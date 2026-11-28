@@ -619,3 +619,40 @@ def test_gemini_api_is_a_known_providers_key(caplog):
         _normalize_custom_provider_entry({"base_url": "https://generativelanguage.googleapis.com/v1beta", "gemini_api": "interactions"},
                                          provider_key="gemini-known-key-probe")
     assert "unknown config keys" not in caplog.text
+
+
+def test_leading_model_tool_call_turn_gets_user_placeholder(gemini):
+    """Compacted histories with template-exempt leading tool turns start on assistant(tool_calls)
+    before the first user row; Interactions rejects a leading function_call with HTTP 400 unless a
+    synthetic user_input placeholder precedes it (parity with generateContent's _merge_alternating)."""
+    _, wire = gemini
+    messages = [
+        {"role": "system", "content": "be brief"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": '{"ok": true}'},
+        {"role": "user", "content": "[CONTEXT COMPACTION] summary"},
+        {"role": "assistant", "content": "done"},
+        {"role": "user", "content": "next"},
+    ]
+    steps, _ = wire.build_input_steps(messages)
+    assert [s["type"] for s in steps] == [
+        "user_input", "thought", "function_call", "function_result", "user_input", "model_output", "user_input",
+    ]
+    request = wire.build_interactions_request(model="gemini-4-neon", messages=messages)
+    assert request["input"][0]["type"] == "user_input"
+    assert request["input"][1]["type"] == "thought"
+    assert request["input"][2]["type"] == "function_call"
+
+
+def test_interactions_request_prepends_user_placeholder_without_later_user_turn(gemini):
+    """A full wire request to /v1beta/interactions must never open with a model function_call even
+    when no user turn appears anywhere in the transcript."""
+    _, wire = gemini
+    messages = [
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": '{"ok": true}'},
+    ]
+    request = wire.build_interactions_request(model="gemini-4-neon", messages=messages)
+    assert [s["type"] for s in request["input"]] == ["user_input", "thought", "function_call", "function_result"]
