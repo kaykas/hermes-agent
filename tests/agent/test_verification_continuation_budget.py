@@ -251,3 +251,59 @@ def test_streamed_interim_then_different_summary_not_marked_previewed(agent, mon
     # CRITICAL: response_previewed must be False — the interim narration was
     # NOT the final response, so the CLI must render the summary.
     assert result["response_previewed"] is False
+
+
+@pytest.mark.parametrize("platform", ["telegram", "slack"])
+def test_verify_on_stop_suppresses_interim_drafts_on_chat_gateways(agent, monkeypatch, platform):
+    """On chat gateways (Telegram, Slack, etc.), rejected verification drafts must not be sent via
+    interim_assistant_callback — otherwise each retry posts a duplicate full reply before the final
+    verified answer lands."""
+    agent.platform = platform
+    agent.max_iterations = 3
+    agent.iteration_budget.max_total = 3
+    answers = iter([
+        _response("candidate one"),
+        _response("candidate two"),
+        _response("candidate three"),
+    ])
+    agent._interruptible_api_call = lambda _kwargs: next(answers)
+    agent._handle_max_iterations = MagicMock(return_value="replacement summary")
+    monkeypatch.setenv("HERMES_VERIFY_ON_STOP", "1")
+
+    emitted = []
+    agent.interim_assistant_callback = lambda text, **kw: emitted.append(text)
+
+    with (
+        patch(
+            "agent.verification_stop.build_verify_on_stop_nudge",
+            side_effect=["verify it", "verify it", None],
+        ),
+        patch("hermes_cli.plugins.invoke_hook", return_value=[]),
+    ):
+        result = agent.run_conversation("edit changed.py")
+
+    assert emitted == []
+    assert result["final_response"] == "candidate three"
+    assert result["completed"] is True
+
+
+def test_verify_on_stop_budget_fallback_still_delivers_on_chat_gateways(agent, monkeypatch):
+    """Suppressing interim sends for rejected verification drafts on Telegram must preserve
+    budget-exhaustion fallback delivery so the single candidate still arrives once."""
+    agent.platform = "telegram"
+    agent._interruptible_api_call = lambda _kwargs: _response("composed report")
+    agent._handle_max_iterations = MagicMock(return_value="replacement summary")
+    monkeypatch.setenv("HERMES_VERIFY_ON_STOP", "1")
+
+    emitted = []
+    agent.interim_assistant_callback = lambda text, **kw: emitted.append(text)
+
+    with (
+        patch("agent.verification_stop.build_verify_on_stop_nudge", return_value="verify it"),
+        patch("hermes_cli.plugins.invoke_hook", return_value=[]),
+    ):
+        result = agent.run_conversation("edit changed.py")
+
+    assert emitted == []
+    assert result["final_response"] == "composed report"
+    assert result["response_previewed"] is False

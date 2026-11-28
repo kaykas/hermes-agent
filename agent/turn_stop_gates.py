@@ -117,11 +117,27 @@ def _late_lsp_verdicts(agent) -> Optional[str]:
             + body)
 
 
+_CHAT_GATEWAY_PLATFORMS = frozenset({
+    "telegram", "slack", "discord", "whatsapp", "signal", "imessage",
+    "mattermost", "matrix", "email", "sms", "dingtalk", "feishu", "wecom",
+    "weixin", "bluebubbles", "homeassistant", "qq", "line",
+})
+
+
+def _is_chat_gateway_platform(agent: Any) -> bool:
+    platform = (getattr(agent, "platform", None) or "").strip().lower()
+    return platform in _CHAT_GATEWAY_PLATFORMS
+
+
 def _append_interim_answer(agent, final_msg, messages, conversation_history, flush_fail_msg: str) -> None:
     """Real content: persist and emit as interim so the user sees the attempted answer;
     only the nudge is flagged synthetic (#65919). A held turn's answer (typed hidden) is not shown
-    and flushes with the turn instead, so a budget fallback can still publish it as the rewrite."""
-    agent._emit_interim_assistant_message(final_msg)
+    and flushes with the turn instead, so a budget fallback can still publish it as the rewrite.
+    On chat gateways (Telegram, Slack, etc.), emitting a rejected verification/LSP draft as a
+    standalone interim message posts duplicate full replies once the verified answer lands, so
+    keep it in the transcript without calling ``_emit_interim_assistant_message``."""
+    if not _is_chat_gateway_platform(agent):
+        agent._emit_interim_assistant_message(final_msg)
     append_message(messages, final_msg)
     if final_msg.get("display_kind") == "hidden":
         return
