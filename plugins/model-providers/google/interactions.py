@@ -24,6 +24,7 @@ from typing import Any, Iterator, Optional
 
 from .native_adapter import (
     _FREE_TIER_GUIDANCE,
+    _INTERRUPTED_RESPONSE_PLACEHOLDER,
     _SKIP_SIGNATURE,
     GeminiAPIError,
     _response_text,
@@ -167,6 +168,13 @@ def _assistant_steps(message: dict[str, Any], names: dict[str, str]) -> list[dic
     return steps
 
 
+_MODEL_STEP_TYPES = ("thought", "function_call", "model_output")
+
+
+def _leading_user_placeholder() -> dict[str, Any]:
+    return {"type": "user_input", "content": [{"type": "text", "text": _INTERRUPTED_RESPONSE_PLACEHOLDER}]}
+
+
 def build_input_steps(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], Optional[str]]:
     """``(steps, system_instruction)`` for a stateless request: the whole history as typed steps."""
     system: list[str] = []
@@ -187,6 +195,11 @@ def build_input_steps(messages: list[dict[str, Any]]) -> tuple[list[dict[str, An
                 steps[-1]["content"].extend(blocks)  # adjacent user turns fold into one input step
             else:
                 steps.append({"type": "user_input", "content": blocks})
+    # Parity with generateContent (_merge_alternating): compacted histories with template-exempt
+    # leading tool turns can open on assistant(tool_calls) before the first user row, which
+    # Interactions rejects with HTTP 400 ("function call turn comes immediately after a user turn").
+    if steps and steps[0]["type"] in _MODEL_STEP_TYPES and any(step["type"] == "user_input" for step in steps):
+        steps.insert(0, _leading_user_placeholder())
     joined = "\n".join(part for part in system if part).strip()
     return steps, joined or None
 
@@ -226,6 +239,8 @@ def build_interactions_request(
     stop: Any = None, thinking_config: Any = None, response_format: Any = None,
 ) -> dict[str, Any]:
     steps, system_instruction = build_input_steps(messages)
+    if steps and steps[0]["type"] in _MODEL_STEP_TYPES:
+        steps.insert(0, _leading_user_placeholder())
     thinking = _normalize_thinking_config(thinking_config) or {}
     generation: dict[str, Any] = {}
     for key, value in (("temperature", temperature), ("top_p", top_p)):
