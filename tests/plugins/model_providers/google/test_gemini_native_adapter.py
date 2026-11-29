@@ -138,7 +138,7 @@ def test_leading_model_function_call_turn_gets_user_placeholder_for_gemini_alter
     after a user turn or after a function response turn"). _merge_alternating
     must prepend a synthetic user placeholder turn so contents[0] is user.
     """
-    from agent.gemini_native_adapter import _build_gemini_contents
+    from plugins.model_providers.google.native_adapter import _build_gemini_contents
 
     messages = [
         {
