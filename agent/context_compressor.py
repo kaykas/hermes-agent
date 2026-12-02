@@ -1076,6 +1076,22 @@ _MAX_KEEP_TOOL_IMAGES = 3
 # Below this window the threshold is floored (raise-only): at 50% the incompressible
 # floor eats the reclaimed headroom and compaction re-fires every 1-2 turns.
 _SMALL_CTX_WINDOW_LIMIT = 512_000
+
+# Fleet patch: models whose prefill latency on >150K-token histories hits the stream read timeout.
+_SLOW_PREFILL_MODEL_MARKERS = ("gemini-4-argon", "kimi-k3.1-pro")
+
+
+def _slow_prefill_cap(model: str) -> int | None:
+    """150K compaction trigger for slow-prefill long-context models; env override, 0 disables."""
+    m = (model or "").lower()
+    if not any(marker in m for marker in _SLOW_PREFILL_MODEL_MARKERS):
+        return None
+    import os
+    try:
+        val = int(os.environ.get("HERMES_SLOW_PREFILL_COMPACT_TOKENS", "150000"))
+    except ValueError:
+        val = 150_000
+    return val if val > 0 else None
 _SMALL_CTX_THRESHOLD_PERCENT = 0.75
 
 
@@ -2537,7 +2553,14 @@ class ContextCompressor(
     def _effective_threshold_cap(self, context_length: int) -> int | None:
         """The configured ``threshold_tokens`` cap clamped to the window; None when no cap is configured."""
         cap = self.threshold_tokens_cap
-        return min(cap, context_length) if cap is not None and cap > 0 else None
+        cap = cap if cap is not None and cap > 0 else None
+        # Fleet patch (contract 20261202-...-5c76b6b7): slow-prefill long-context models re-prefill the
+        # whole history per hop, so >150K-token turns hit the read timeout and retry uncompacted.
+        # Cap their trigger at 150K (HERMES_SLOW_PREFILL_COMPACT_TOKENS, 0 disables) unless a lower cap is set.
+        _slow = _slow_prefill_cap(getattr(self, "model", "") or "")
+        if _slow is not None and (cap is None or _slow < cap):
+            cap = _slow
+        return min(cap, context_length) if cap is not None else None
 
     def preview_threshold_tokens(self, model: str, context_length: int, provider: str = "") -> int:
         """The trigger ``update_model`` would install, without mutating state."""
