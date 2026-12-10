@@ -22,13 +22,20 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-import hermes_yaml
 
-import run_agent
-from agent import chat_completion_helpers as helpers
-from agent.agent_runtime_helpers import force_close_tcp_sockets
-from agent.gemini_native_adapter import GeminiNativeClient
-from agent.process_bootstrap import build_keepalive_http_client
+# Module level on purpose: importing ``run_agent`` runs the bootstrap's interrupted-update check,
+# which must happen at collection, before the home I/O guard is armed. The fallback exists only so
+# the replay transcript and server stay importable by a bare interpreter without Hermes' deps.
+try:
+    import run_agent
+    from agent import chat_completion_helpers as helpers
+    from agent.agent_runtime_helpers import force_close_tcp_sockets
+    from agent.gemini_native_adapter import GeminiNativeClient
+    from agent.process_bootstrap import build_keepalive_http_client
+except ModuleNotFoundError:
+    run_agent = None
+
+pytestmark = pytest.mark.skipif(run_agent is None, reason="needs the Hermes test environment")
 
 MODEL = "gemini-4-argon"
 STALE_WINDOW = 2.0  # providers.gemini.models.gemini-4-argon.stale_timeout_seconds in the replay
@@ -128,8 +135,8 @@ def argon_home(tmp_path, monkeypatch):
     the floor (#115024). ``HERMES_STREAM_STALE_TIMEOUT`` cannot shorten it."""
     home = tmp_path / "hermes"
     home.mkdir()
-    (home / "config.yaml").write_text(hermes_yaml.safe_dump({"providers": {"gemini": {
-        "models": {MODEL: {"stale_timeout_seconds": STALE_WINDOW}}}}}))
+    config = {"providers": {"gemini": {"models": {MODEL: {"stale_timeout_seconds": STALE_WINDOW}}}}}
+    (home / "config.yaml").write_text(json.dumps(config))  # JSON is valid YAML
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_STREAM_RETRIES", "1")
     monkeypatch.setenv("HERMES_STREAM_READ_TIMEOUT", str(READ_TIMEOUT))
@@ -146,7 +153,7 @@ def _argon_agent(base_url: str, shown: list[str] | None = None):
     agent._interrupt_requested = False
     if shown is not None:  # a display consumer (CLI/gateway) that puts deltas in front of the user
         agent.stream_delta_callback = shown.append
-    built: list[GeminiNativeClient] = []
+    built: list = []
 
     def _native_request_client(**_kwargs):
         # The production builder (``_gemini_native_client``) only fires for a Google host;
