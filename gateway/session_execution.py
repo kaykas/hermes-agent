@@ -57,6 +57,25 @@ def _refresh_local_compaction(agent: Any) -> None:
         apply_live_compaction_settings(agent, section)
 
 
+def _apply_dm_summary_limit(agent, source, user_config):
+    """Only bound direct Telegram history backed by in-place, searchable storage."""
+    from agent.context_compressor import ContextCompressor
+
+    cc = getattr(agent, "context_compressor", None)
+    if type(cc) is not ContextCompressor:
+        return
+    limit = cfg_get(user_config or {}, "compression", "telegram_dm_summary_chars", default=0)
+    eligible = (
+        getattr(source, "platform", None) == Platform.TELEGRAM
+        and getattr(source, "chat_type", None) == "dm"
+        and getattr(agent, "compression_in_place", False) is True
+        and cc.tail_mode == "lean" and bool(getattr(cc, "_session_id", None))
+        and (cc._session_db is not None or cc._persistence is not None)
+        and type(limit) is int and 16000 <= limit <= 64000
+    )
+    cc.telegram_dm_summary_chars = limit if eligible else 0
+
+
 class GatewaySessionAgentMixin:
     # ── agent resolution (cache reuse vs fresh build) ───────────────────────────────────────
 
@@ -298,4 +317,5 @@ class GatewaySessionAgentMixin:
         # The chat's idle policy (a channel override, else the global key), read every turn: a cached
         # agent keeps whatever its build saw, and the background idle run reads this value.
         agent.compression_idle_compact_after_seconds = runner._idle_compact_after_for_source(ctx.source, ctx.user_config)
+        _apply_dm_summary_limit(agent, ctx.source, ctx.user_config)
         return agent, found.reused

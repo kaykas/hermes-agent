@@ -2413,6 +2413,9 @@ def _record_run_outcome(
     ``no_change`` tick, or an empty/gated script run). The desktop's Bell tray reads it to tell
     results worth surfacing from bookkeeping-only ticks; a later run overwrites it either way.
     """
+    from cron.monitor import record_monitor_agent_result
+
+    record_monitor_agent_result(job, success)
     job["last_run_at"] = now
     job["last_run_silent"] = bool(silent)
     job.pop("manual_run_at", None)

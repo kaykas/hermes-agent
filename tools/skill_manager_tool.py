@@ -212,6 +212,101 @@ def _description_budget_error(content: str, before: Optional[str] = None) -> Opt
         f"Move detail into the skill body.")
 
 
+_TRAILING_PUNCT = ".,;:!?-\u2013\u2014/(['\"` \t"
+
+
+def shorten_skill_description(desc: str, limit: Optional[int] = None) -> str:
+    """*desc* fitted to *limit* (default get_skill_desc_limit(), 60 unless the profile widens its
+    index): cut at the last word boundary at or before ``limit - 3`` chars, strip trailing
+    punctuation, then append '...' (the result stays within *limit*). Unchanged when it fits."""
+    limit = limit or get_skill_desc_limit()
+    desc = " ".join(desc.split())
+    if len(desc) <= limit:
+        return desc
+    budget = max(limit - 3, 1)
+    # One char past the budget: whitespace there means the word ending at the budget is whole.
+    cut = max((i for i, ch in enumerate(desc[:budget + 1]) if ch.isspace()), default=-1)
+    head = desc[:cut] if cut > 0 else desc[:budget]
+    head = head.rstrip().rstrip(_TRAILING_PUNCT).rstrip() or desc[:budget]
+    return head + "..." if len(head) + 3 <= limit else head[:limit]
+
+
+def _replace_description(content: str, new_desc: str) -> Optional[str]:
+    """*content* with the frontmatter ``description`` replaced by *new_desc* (every other key and the
+    body byte-identical), or None when the frontmatter cannot be rewritten safely."""
+    bom = "\ufeff" if content.startswith("\ufeff") else ""
+    text = content[len(bom):]
+    if not text.startswith("---"):
+        return None
+    end = _FRONTMATTER_END_RE.search(text[3:])
+    if not end:
+        return None
+    fm_text = text[3:end.start() + 3]
+    lines = fm_text.split("\n")
+    starts = [i for i, line in enumerate(lines) if re.match(r"description\s*:", line)]
+    if len(starts) != 1:
+        return None
+    first = starts[0]
+    last = first
+    # A block scalar or plain multi-line value continues on indented (or blank) lines.
+    while last + 1 < len(lines) and (not lines[last + 1].strip() or lines[last + 1][:1] in (" ", "\t")):
+        last += 1
+    while last > first and not lines[last].strip():  # keep trailing blank lines outside
+        last -= 1
+    dumped = yaml.safe_dump({"description": new_desc}, width=10 ** 6, allow_unicode=True,
+                            default_flow_style=False).strip()
+    if "\n" in dumped:
+        return None
+    new_fm = "\n".join(lines[:first] + [dumped] + lines[last + 1:])
+    new_content = bom + "---" + new_fm + text[end.start() + 3:]
+    try:
+        old_map = yaml.safe_load(fm_text)
+        new_map = yaml.safe_load(new_fm)
+    except yaml.YAMLError:
+        return None
+    if not isinstance(old_map, dict) or not isinstance(new_map, dict):
+        return None
+    if str(new_map.get("description")) != new_desc:
+        return None
+    if {k: v for k, v in old_map.items() if k != "description"} != {
+            k: v for k, v in new_map.items() if k != "description"}:
+        return None
+    return new_content
+
+
+def _fit_description_budget(content: str, before: Optional[str] = None
+                            ) -> tuple[str, Optional[dict[str, str]], Optional[str]]:
+    """``(content, shortened, error)`` for a root SKILL.md write. A written description over the index
+    width is shortened in place (:func:`shorten_skill_description`) instead of refused; ``shortened``
+    is ``{"from": old, "to": new}``. An empty written description, or one whose frontmatter cannot be
+    rewritten safely, is refused. An unchanged legacy description is left alone."""
+    desc = _description_of(content)
+    changed = before is None or desc != _description_of(before)
+    if changed and desc is not None and not desc.strip():
+        return content, None, "Description cannot be empty: state when to use the skill in one sentence."
+    err = _description_budget_error(content, before=before)
+    if not err:
+        return content, None, None
+    short = shorten_skill_description(desc or "")
+    fitted = _replace_description(content, short) if short and len(short) < len(desc or "") else None
+    if fitted is None:
+        return content, None, err
+    return fitted, {"from": desc or "", "to": short}, None
+
+
+def _report_shortened(result: dict[str, Any], fitted: dict[str, Any]) -> dict[str, Any]:
+    """Tell the agent its description was shortened (and to what) in the write's result."""
+    shortened = fitted.get("shortened")
+    if not shortened:
+        return result
+    result["description_shortened"] = shortened
+    note = (f"Description was {len(shortened['from'])} chars, over the {get_skill_desc_limit()}-char "
+            f"skill index; it was saved shortened to: \"{shortened['to']}\". Patch the description if "
+            "you want different wording.")
+    result["note"] = f"{result['note']}\n{note}" if result.get("note") else note
+    return result
+
+
 def _validate_content_size(content: str, label: str = "SKILL.md") -> Optional[str]:
     if len(content) > MAX_SKILL_CONTENT_CHARS:
         return (
@@ -458,17 +553,23 @@ def _locate_for_write(name: str, action: str, not_found_suffix: str = ""):
 
 
 def _guarded_write(name: str, skill_dir: Path, target: Path, action: str, label: str,
-                   content: str) -> Optional[dict[str, Any]]:
+                   content: str, fitted: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
     """Read-before-write guard (existing targets only), the description budget for the root SKILL.md
-    (whichever action and file_path reach it), atomic write, then the security scan; a blocked scan
-    restores the original (or unlinks a new file). Error dict or None."""
+    (whichever action and file_path reach it: an over-width description is shortened, see
+    :func:`_fit_description_budget`), atomic write, then the security scan; a blocked scan
+    restores the original (or unlinks a new file). Error dict or None. When the description was
+    shortened, *fitted* receives ``content`` (what was written) and ``shortened``."""
     original = None
     if target.exists():
         if read_guard := _background_review_read_before_write_guard(name, target, action, label):
             return read_guard
         original = target.read_text(encoding="utf-8-sig")
-    if target == skill_dir / "SKILL.md" and (err := _description_budget_error(content, before=original)):
-        return _err(err)
+    if target == skill_dir / "SKILL.md":
+        content, shortened, err = _fit_description_budget(content, before=original)
+        if err:
+            return _err(err)
+        if shortened and fitted is not None:
+            fitted.update(content=content, shortened=shortened)
     scope, baseline, scan_error = _scan_baseline(skill_dir, target)
     if scan_error:
         return _err(scan_error)
@@ -561,10 +662,12 @@ def _create_skill(name: str, content: str, category: str | None = None) -> dict[
             return _err(f"Cannot create skill '{name}': {skill_dir} already exists (not an empty "
                         "directory, or unreadable). Choose another name, or move/remove that path and retry.")
     skill_md = skill_dir / "SKILL.md"
-    if guard := _guarded_write(name, skill_dir, skill_md, "create", "SKILL.md", content):
+    fitted: dict[str, Any] = {}
+    if guard := _guarded_write(name, skill_dir, skill_md, "create", "SKILL.md", content, fitted):
         with suppress(OSError):  # rmdir, not rmtree: only an empty dir goes, anything foreign stays
             skill_dir.rmdir()
         return guard
+    content = fitted.get("content", content)
     root = _skills_dir()  # display relative under the profile dir; absolute under skills.create_dir
     display = skill_dir.relative_to(root) if skill_dir.is_relative_to(root) else skill_dir
     result = {
@@ -575,7 +678,7 @@ def _create_skill(name: str, content: str, category: str | None = None) -> dict[
                 f"skill_manage(action='write_file', name='{name}', file_path='references/example.md', "
                 "file_content='...')"}
     _attach_lint_findings(_add_description_prompt_preview(result, content), skill_md)
-    return result
+    return _report_shortened(result, fitted)
 
 
 def _edit_skill(name: str, content: str) -> dict[str, Any]:
@@ -583,13 +686,16 @@ def _edit_skill(name: str, content: str) -> dict[str, Any]:
     if err := _validate_frontmatter(content) or _validate_content_size(content):
         return _err(err)
     skill_dir, guard = _locate_for_write(name, "edit")
+    fitted: dict[str, Any] = {}
     # SKILL.md always exists here (_find_skill requires it), so a blocked scan restores it.
-    if guard := guard or _guarded_write(name, skill_dir, skill_dir / "SKILL.md", "edit", "SKILL.md", content):
+    if guard := guard or _guarded_write(name, skill_dir, skill_dir / "SKILL.md", "edit", "SKILL.md", content,
+                                        fitted):
         return guard
+    content = fitted.get("content", content)
     result = {
         "success": True, "message": f"Skill '{name}' updated (full rewrite).",
         "path": str(skill_dir), "_change": {"description": _description_preview(content)}}
-    return _add_description_prompt_preview(result, content)
+    return _report_shortened(_add_description_prompt_preview(result, content), fitted)
 
 
 def _patch_skill(name: str, old_string: str, new_string: str, file_path: str | None = None,
@@ -631,7 +737,8 @@ def _patch_skill(name: str, old_string: str, new_string: str, file_path: str | N
         return _err(err)
     if not file_path and (err := _validate_frontmatter(new_content)):
         return _err(f"Patch would break SKILL.md structure: {err}")
-    if guard := _guarded_write(name, skill_dir, target, "patch", target_label, new_content):
+    fitted: dict[str, Any] = {}
+    if guard := _guarded_write(name, skill_dir, target, "patch", target_label, new_content, fitted):
         return guard
     result = {
         "success": True,
@@ -643,7 +750,7 @@ def _patch_skill(name: str, old_string: str, new_string: str, file_path: str | N
     # (oversized-body, incident-log-shape) — a clean patch attaches nothing and stays quiet.
     if not file_path:
         _attach_lint_findings(result, target, before=content)
-    return result
+    return _report_shortened(result, fitted)
 
 
 def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> dict[str, Any]:
@@ -713,9 +820,11 @@ def _write_file(name: str, file_path: str, file_content: str) -> dict[str, Any]:
     if guard:
         return guard
     target, err = _resolve_supporting_file(skill_dir, file_path)
-    if guard := err or _guarded_write(name, skill_dir, target, "write_file", file_path, file_content):
+    fitted: dict[str, Any] = {}
+    if guard := err or _guarded_write(name, skill_dir, target, "write_file", file_path, file_content, fitted):
         return guard
-    result = {"success": True, "message": f"File '{file_path}' written to skill '{name}'.", "path": str(target)}
+    result = _report_shortened(
+        {"success": True, "message": f"File '{file_path}' written to skill '{name}'.", "path": str(target)}, fitted)
     # references/ is where per-session hoarding shows up; surface the sprawl finding on the write
     # that crosses the line so the review fork sees it in the same turn.
     if file_path.startswith("references/") and (skill_dir / "SKILL.md").exists():

@@ -486,7 +486,16 @@ def build_subprocess_env(
             # exactly as they do in the launch process (``_apply_managed_env`` applies them last).
             restore_managed_env(env)
     if scrub_secrets:
-        return _sanitize_subprocess_env(env, dict(extra) if extra else None)
+        env = _sanitize_subprocess_env(env, dict(extra) if extra else None)
+        # The general factory guarantees its children the running interpreter.
+        # Keep this out of _finalize_child_env: terminal and sanitizer callers
+        # have their own operator-PATH precedence contracts. Re-apply the
+        # selected Hermes shim last so an interpreter-dir shim cannot shadow it.
+        path_key = _path_env_key(env)
+        if path_key is not None:
+            env[path_key] = _prepend_hermes_bin_dir(
+                _prepend_current_python_bin_dir(env.get(path_key, "")), move_to_front=True)
+        return env
     if inherit_profile_home:
         _apply_profile_home(env)
     if extra:
@@ -867,12 +876,26 @@ def _resolve_hermes_bin_dir() -> str | None:
     return _HERMES_BIN_DIR
 
 
-def _prepend_hermes_bin_dir(existing_path: str) -> str:
-    """Prepend the hermes install dir to ``existing_path`` if missing. A sealed payload's
-    launcher dir moves to the front even when already listed: a login PATH can list
-    another install's ``hermes`` ahead of it."""
+def _prepend_current_python_bin_dir(existing_path: str) -> str:
+    """Put the running Hermes interpreter first so child ``python3`` has its packages."""
+    bin_dir = os.path.dirname(sys.executable) if sys.executable else ""
+    shim = "python3.exe" if _IS_WINDOWS else "python3"
+    if not bin_dir or not os.path.isfile(os.path.join(bin_dir, shim)):
+        return existing_path
+    rest = [entry for entry in existing_path.split(os.pathsep) if entry and entry != bin_dir]
+    return os.pathsep.join([bin_dir, *rest])
+
+
+def _prepend_hermes_bin_dir(existing_path: str, *, move_to_front: bool = False) -> str:
+    """Prepend the hermes install dir to ``existing_path`` if missing.
+
+    A sealed payload's launcher dir moves to the front even when already listed:
+    a login PATH can list another install's ``hermes`` ahead of it. The general
+    factory requests the same final-transform guarantee; other callers preserve
+    an existing non-payload entry's position.
+    """
     bin_dir = _resolve_hermes_bin_dir()
-    if bin_dir and _HERMES_BIN_DIR_IS_PAYLOAD:
+    if bin_dir and (move_to_front or _HERMES_BIN_DIR_IS_PAYLOAD):
         rest = [entry for entry in existing_path.split(os.pathsep) if entry and entry != bin_dir]
         return os.pathsep.join([bin_dir, *rest])
     return _prepend_missing_path_entries(existing_path, [bin_dir] if bin_dir else [])
@@ -1170,7 +1193,13 @@ def _start_posix_group_term(proc) -> _PendingPosixGroupKill | None:
     try:
         pgid = os.getpgid(proc.pid)
     except ProcessLookupError:
-        if (pgid := getattr(proc, "_hermes_pgid", None)) is None:
+        pgid = getattr(proc, "_hermes_pgid", None)
+        if pgid is None:
+            # Direct-Popen callers can reach cleanup after a short-lived child has
+            # already exited. Without a cached PGID there is nothing safe to signal;
+            # a dead child is normal teardown, not a tool failure (rg ESRCH race).
+            if proc.poll() is not None:
+                return None
             raise
     descendants = _snapshot_descendants(proc.pid)
     if not _leader_is_ours(pgid, expected_start):

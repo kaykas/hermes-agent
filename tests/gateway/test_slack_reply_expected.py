@@ -38,10 +38,17 @@ def _message(text, ts, **extra):
                                                  thread_ts=THREAD), True),
     ({"thread_followup_silence": True, "free_response_channels": CHANNEL_ID, "reply_in_thread": False},
      _message("any update?", "1.13"), None),
+    ({"free_response_channels": "C0CGT5C0WG7"},
+     _message("<@U0BSHRLESQ4> please help with the league", "1.14",
+              channel="C0CGT5C0WG7", channel_type="mpim"), False),
+    ({"thread_followup_silence": True},
+     _message("done?", "1.16", channel="C0CGT5C0WG7", channel_type="mpim",
+              thread_ts=THREAD), False),
 ], ids=["dm", "mention", "reaction", "thread-followup", "peer-addressed", "free-channel-top-level",
         "flat-channel-followup", "peer-led-but-mentions-bot", "thread-followup-silence-on",
         "thread-followup-silence-off", "thread-followup-silence-on-mention", "thread-followup-silence-on-dm",
-        "thread-followup-silence-on-flat-channel"])
+        "thread-followup-silence-on-flat-channel", "single-target-top-level-mpim",
+        "mpim-thread-followup-silence-on"])
 async def test_admitted_message_carries_whether_it_was_addressed(adapter, extra, event, expected):
     adapter.config.extra.update(extra)
     adapter._mentioned_threads.add(THREAD)

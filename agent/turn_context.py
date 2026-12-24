@@ -1792,6 +1792,55 @@ def _request_context_row(agent: Any, messages: list, has_context: Any) -> Any:
     return row
 
 
+def _lean_replay_copy(agent, source, wire):
+    """Omit a generated path appendix on the request copy only. Storage keeps all references."""
+    if not source.get("_compressed_summary") or source.get("api_content"):
+        return
+    engine = getattr(agent, "context_compressor", None)
+    cap = getattr(engine, "telegram_dm_summary_chars", 0)
+    text = wire.get("content")
+    if type(cap) is not int or cap <= 0 or not isinstance(text, str) or len(text) <= cap:
+        return
+    from agent.context_compressor import (
+        ContextCompressor, SUMMARY_PREFIX, _SUMMARY_END_MARKER, _LEAN_RECOVERY_HEADING,
+    )
+    from agent.context_compressor_tail import _SKILL_SAFETY_SUFFIX
+    from tools.results import ARCHIVE_LIST_HEADING, _ARCHIVE_LIST_BLOCK_RE
+
+    prefix, end = SUMMARY_PREFIX + "\n", "\n\n" + _SUMMARY_END_MARKER
+    # Assembly can wrap a summary with a preserved prior turn, even an empty one.
+    # Keep the entire wrapper verbatim; ambiguous boundaries must pass through.
+    from session_rules.turns import _MERGED_PRIOR_CONTEXT_HEADER, _MERGED_SUMMARY_DELIMITER
+    header = _MERGED_PRIOR_CONTEXT_HEADER + "\n"
+    if text.startswith(header):
+        # Native replay blocks are authoritative. Never make an inconsistent second copy.
+        if any(source.get(k) for k in ("codex_message_items", "anthropic_content_blocks", "bedrock_content_blocks")):
+            return
+        boundary = "\n\n" + _MERGED_SUMMARY_DELIMITER + "\n\n"
+        if (text.count(_MERGED_SUMMARY_DELIMITER) != 1 or text.count(SUMMARY_PREFIX) != 1
+                or text.count(_MERGED_PRIOR_CONTEXT_HEADER) != 1 or text.find(boundary) < len(header)):
+            return
+        prefix = text.partition(boundary)[0] + boundary + prefix
+    if not (isinstance(engine, ContextCompressor) and text.startswith(prefix)
+            and text.count(_SUMMARY_END_MARKER) == 1):
+        return  # Never rewrite an ambiguous or legacy carrier.
+    body, separator, live_tail = text[len(prefix):].partition(end)
+    if not separator:
+        return
+    if len(body) <= cap:
+        return
+    rule = _SKILL_SAFETY_SUFFIX if body.endswith(_SKILL_SAFETY_SUFFIX) else ""
+    main = body.removesuffix(rule)
+    lead, heading, footer = main.rpartition("\n\n" + _LEAN_RECOVERY_HEADING + "\n")
+    if not heading or "session_search(" not in footer:
+        return
+    # The generated appendix is terminal. Never strip similar text from the actual narrative.
+    start = footer.find("\n\n" + ARCHIVE_LIST_HEADING)
+    if start < 0 or not _ARCHIVE_LIST_BLOCK_RE.fullmatch(footer[start:]):
+        return
+    wire["content"] = prefix + lead + heading + footer[:start] + rule + end + live_tail
+
+
 def build_api_messages(
     agent: Any, messages: list[dict[str, Any]], *, current_turn_user_idx: Any,
     ext_prefetch_cache: Any, plugin_user_context: Any, active_system_prompt: Any,
@@ -1825,7 +1874,8 @@ def build_api_messages(
     # rather than silently un-freezing it.
     turn_now = agent._current_turn_timestamp
     split = current_turn_user_idx if has_current else 0
-    canonical_messages = canonicalize_replay_history(messages[:split], now=turn_now) + messages[split:]
+    history = canonicalize_replay_history(messages[:split], now=turn_now)
+    canonical_messages = history + messages[split:]
     # Disambiguate folded calls sharing a provider ID via distinct durable occurrence UIDs
     # BEFORE PERSISTENCE_ONLY_MESSAGE_FIELDS strips TOOL_CALL_UIDS / TOOL_CALL_UID below.
     from session_rules.recovery import alias_duplicate_occurrence_wire_ids
@@ -1877,6 +1927,9 @@ def build_api_messages(
             # prefix stays byte-stable. User rows carry the injection sidecar; user
             # and assistant rows may carry a sanitize-divergence sidecar.
             api_msg["content"] = _api_content
+
+        if idx < len(history):
+            _lean_replay_copy(agent, msg, api_msg)
 
         # Replay stored reasoning on every carrier the active route reads (and strip the
         # rest): message_sanitization.reasoning_replay_route owns the decision.

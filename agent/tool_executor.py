@@ -90,6 +90,14 @@ logger = logging.getLogger(__name__)
 _pairing_tool_call_id = coalesce_tool_call_id  # canonical id used by the persisted assistant message
 
 
+def _head_tail_preview(text: str, head: int = 120, tail: int = 200) -> str:
+    """Error-log preview that keeps the END of a long result. Tracebacks put the exception last;
+    a plain head cut logged 'runner.py", line 124' as 'line 12' and hid the real error."""
+    if len(text) <= head + tail + 5:
+        return text
+    return f"{text[:head]} … {text[-tail:]}"
+
+
 def _tc_name(tool_call: Any) -> str:
     return getattr(getattr(tool_call, "function", None), "name", "") or "tool"
 
@@ -1875,7 +1883,7 @@ def _publish_sequential_result(agent, messages: list, ref: _ToolCallRef, managed
         agent, messages, ref, function_result,
         budget=budget, tool_duration=tool_duration, is_error=_is_error_result, blocked=managed.blocked,
         effect_disposition=("unknown" if managed.dispatched else "none") if _execution_timed_out else None, observed=True, facts=managed.facts,
-        error_preview=lambda res: res[:200] if isinstance(res, str) and not agent.verbose_logging else res,
+        error_preview=lambda res: (_head_tail_preview(res) if isinstance(res, str) and not agent.verbose_logging else res),
         success_log_chars=_result_len,
         verbose_text=_multimodal_text_summary,
     )

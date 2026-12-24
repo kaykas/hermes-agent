@@ -485,9 +485,9 @@ class GatewayTurnHygieneMixin:
             "proceeding without compression this turn%s",
             session_entry.session_id, time.monotonic() - attempt.wait_started, _log_suffix,
         )
-        await self._hmwa_hygiene_notify(
-            source, attempt.meta, t("gateway.compress.turnhold_deferred"), "compression-turnhold notice",
-        )
+        # Turn-hold is routine scheduling state, not an operator-facing event.
+        # Keep it in the gateway log; actionable compression failures still notify.
+        # (v1.0.0 passes ``exc`` explicitly, so re-raise it rather than a bare raise.)
         raise exc
 
     async def _hmwa_hygiene_on_timeout(self, attempt, hs, session_entry, session_key, source, exc):
@@ -793,6 +793,10 @@ class GatewayTurnHygieneMixin:
                 # A plugin engine rebinds the SessionDB the agent bound it with, which the agent's close() closes.
                 _bind_hyg_state(context_engine_session_db(_hyg_agent, _hyg_session_db), session_entry.session_id,
                                 **context_engine_persistence(_bind_hyg_state, _hyg_session_db))
+            # The detached pre-turn compressor never visits the live-agent cache.
+            # Apply the same policy after binding the real session and archive.
+            from gateway.session_execution import _apply_dm_summary_limit
+            _apply_dm_summary_limit(_hyg_agent, source, getattr(hs, "data", None) or {})
             # The cached live agent is evicted below: hand its prepared summary (compression.prepare_ahead)
             # to this compaction instead of paying for a second one and discarding the first.
             from gateway.run import _cached_agent_for_hygiene

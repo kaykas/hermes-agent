@@ -965,6 +965,22 @@ _MAX_KEEP_TOOL_IMAGES = 3
 # Below this window the threshold is floored (raise-only): at 50% the incompressible
 # floor eats the reclaimed headroom and compaction re-fires every 1-2 turns.
 _SMALL_CTX_WINDOW_LIMIT = 512_000
+
+# Fleet patch: models whose prefill latency on >150K-token histories hits the stream read timeout.
+_SLOW_PREFILL_MODEL_MARKERS = ("gemini-4-argon", "kimi-k3.1-pro")
+
+
+def _slow_prefill_cap(model: str) -> int | None:
+    """150K compaction trigger for slow-prefill long-context models; env override, 0 disables."""
+    m = (model or "").lower()
+    if not any(marker in m for marker in _SLOW_PREFILL_MODEL_MARKERS):
+        return None
+    import os
+    try:
+        val = int(os.environ.get("HERMES_SLOW_PREFILL_COMPACT_TOKENS", "150000"))
+    except ValueError:
+        val = 150_000
+    return val if val > 0 else None
 _SMALL_CTX_THRESHOLD_PERCENT = 0.75
 
 
@@ -2390,7 +2406,14 @@ class ContextCompressor(
     def _effective_threshold_cap(self, context_length: int) -> int | None:
         """The configured ``threshold_tokens`` cap clamped to the window; None when no cap is configured."""
         cap = self.threshold_tokens_cap
-        return min(cap, context_length) if cap is not None and cap > 0 else None
+        cap = cap if cap is not None and cap > 0 else None
+        # Fleet patch (contract 20261202-...-5c76b6b7): slow-prefill long-context models re-prefill the
+        # whole history per hop, so >150K-token turns hit the read timeout and retry uncompacted.
+        # Cap their trigger at 150K (HERMES_SLOW_PREFILL_COMPACT_TOKENS, 0 disables) unless a lower cap is set.
+        _slow = _slow_prefill_cap(getattr(self, "model", "") or "")
+        if _slow is not None and (cap is None or _slow < cap):
+            cap = _slow
+        return min(cap, context_length) if cap is not None else None
 
     def preview_threshold_tokens(self, model: str, context_length: int, provider: str = "") -> int:
         """The trigger ``update_model`` would install, without mutating state."""
@@ -3241,10 +3264,52 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             logger.info("Lean tail: demoted %d stale tool result(s)", demoted)
         return result
 
+    telegram_dm_summary_chars = 0  # opt-in; only the gateway sets this on eligible chats
+
+    def _bounded_chat_history(self, text: str, *, footer: str = "") -> str:
+        """Bound the rolling body, never the live tail, provenance envelope or archive."""
+        limit = self.telegram_dm_summary_chars
+        if not limit:
+            return text
+        # Reserve exact reload markers and the recovery pointer before trimming prose.
+        names = _extract_pruned_skill_names(text)[:_MAX_PRUNED_SKILL_MARKERS]
+        suffix = _reinject_pruned_skill_markers("", names) + footer
+        # Assembly appends the skill safety rule after this bound; reserve it so the stored
+        # checkpoint (excluding the generated archive list, which only the request copy omits) fits.
+        from agent.context_compressor_tail import _SKILL_SAFETY_SUFFIX
+        available = limit - len(suffix) - len(_SKILL_SAFETY_SUFFIX)
+        if available < 6000:
+            raise ValueError("not enough room for safe history and skill recovery")
+        body = text
+        for name in names:
+            body = body.replace(_skill_pruned_marker(name), "")
+        body = body.strip()
+        if len(body) > available:
+            # Old handoffs can contain a very long numbered log before live constraints.
+            parts = re.split(r"(?m)(?=^## )", body)
+            priority = (HISTORICAL_TASK_HEADING, "## Constraints", "## Active State", "## Blocked",
+                        "## Key Decisions", "## Goal", "## Critical Context", "## Unverified")
+            kept = []
+            for title in priority:
+                part = next((p for p in parts if p.startswith(title)), "")
+                if part and available > 512:
+                    chunk = elide(part.strip(), min(2000, available - 2))
+                    kept.append(chunk)
+                    available -= len(chunk) + 2
+            other = "".join(p for p in parts if not p.startswith(priority)).strip()
+            if other and available > 512:
+                kept.append(elide(other, available - 2))
+            body = "\n\n".join(kept)
+        return body + suffix
+
     def _augment_summary_lean(self, summary: str, turns_to_summarize: list[dict[str, Any]]) -> str:
         """Append deterministic lean-mode sections to a summary; no-op in legacy mode."""
         if getattr(self, "tail_mode", "lean") != "lean":
             return summary
+        if self.telegram_dm_summary_chars:
+            prefix = SUMMARY_PREFIX + "\n" if summary.startswith(SUMMARY_PREFIX) else ""
+            footer = _build_recovery_footer(self._session_id, len(turns_to_summarize))
+            return prefix + self._bounded_chat_history(summary.removeprefix(prefix), footer=footer)
         for heading, build in (
             (_LEAN_ANCHOR_HEADING, lambda: _redact_compaction_text(_build_anchor_index(turns_to_summarize))),
             (_LEAN_USER_MESSAGES_HEADING, lambda: _redact_compaction_text(_build_verbatim_user_section(turns_to_summarize))),
@@ -3494,6 +3559,22 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             "summary — replace any that appear with [REDACTED]. Note that credentials were present, but do "
             "not preserve their values."
         )
+        if self.telegram_dm_summary_chars:
+            # Replace the running log instead of asking the model to expand it on every pass.
+            instructions = (
+                _summarizer_preamble + "\nWrite a replacement checkpoint under 2000 tokens. "
+                "Keep current restrictions, corrections, unresolved work, exact identifiers and verified outcomes. "
+                "Omit historical logs, resolved detail and repeated material. Older turns are searchable.\n"
+                f"{HISTORICAL_TASK_HEADING}\n{_section['historical_task']}\n"
+                f"## Goal\n{_section['goal']}\n## Constraints & Preferences\n{_section['constraints']}\n"
+                "## Active State\n## Blocked\n## Key Decisions\n## Unverified / Working Hypotheses\n"
+                + self._temporal_anchoring_rule()
+            )
+            if focus_topic:
+                instructions += f"\nPrioritize this topic within the same limit: {focus_topic}"
+            previous = self._bounded_chat_history(self._previous_summary or "")
+            material = f"PREVIOUS SUMMARY:\n{previous}\n\nNEW TURNS:\n{content_to_summarize}{_memory_section}"
+            return [{"role": "system", "content": instructions}, {"role": "user", "content": material}]
         # Lean mode folds the session log into this SAME single request (one aux call).
         _session_log_section = _LEAN_SESSION_LOG_SECTION if getattr(self, "tail_mode", "lean") == "lean" else ""
         _template_sections = self._summary_template_sections(_section, summary_budget, _session_log_section)
