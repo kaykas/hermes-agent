@@ -14,6 +14,8 @@ from __future__ import annotations
 
 from typing import Optional
 
+from agent.retry_utils import stream_transport_source
+
 # No TCP/TLS connection was established: raising the read timeout will not help.
 _CONNECT_TIMEOUT_TYPES = frozenset({"ConnectTimeout", "ConnectTimeoutError"})
 # The request was sent (or a stream was open) but no bytes arrived in time.
@@ -29,7 +31,7 @@ _OTHER_TIMEOUT_TYPES = frozenset({"PoolTimeout", "WriteTimeout"})
 def _timeout_phase(error: BaseException) -> Optional[str]:
     """``"connect"``, ``"read"``, or ``None`` when no timeout is in the chain."""
     phase = None
-    current: Optional[BaseException] = error
+    current: Optional[BaseException] = stream_transport_source(error)
     seen: set[int] = set()
     while current is not None and id(current) not in seen:
         seen.add(id(current))

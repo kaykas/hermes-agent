@@ -61,6 +61,23 @@ _ROUTE_DEFAULT_HEADERS = (
 )
 
 
+def _refuse_send(_request: Any) -> None:
+    import httpx
+    raise httpx.RemoteProtocolError("request client was aborted by Hermes; nothing more is sent on it")
+
+
+def _refuse_new_sends(client: Any) -> None:
+    """Fail every later send on an aborted native Gemini client before it reaches the network.
+
+    Its stream loop answers a dropped socket by resending from the last ``continuationToken``, so shutting the
+    socket down alone starts another billed request for a cancelled attempt. The hook sits on this client's
+    own ``httpx.Client``: siblings on the same shared transport keep sending."""
+    import httpx
+    http_client = getattr(client, "_http", None)
+    if isinstance(http_client, httpx.Client):
+        http_client.event_hooks = {**http_client.event_hooks, "request": [_refuse_send]}
+
+
 def _reset_slot(cache: dict, *, in_use: bool = False) -> None:
     cache["client"] = None
     cache["key"] = None
@@ -507,6 +524,7 @@ class ClientLifecycleMixin:
             if callable(getattr(type(client), "cancel", None)):
                 client.cancel()
                 return
+            _refuse_new_sends(client)  # before the shutdown: the woken reader may resend at once
             shutdown_count = self._force_close_tcp_sockets(client)
             # Zero sockets shut down means the worker stays blocked — WARN, not success.
             # tcp_force_closed=0 means the stranger-thread abort found no sockets to shut down — the worker

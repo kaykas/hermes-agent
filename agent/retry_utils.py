@@ -282,6 +282,20 @@ def retry_error_source(error: Any) -> Any:
     return source if _status_of(source) == 429 else error
 
 
+def stream_transport_source(error: Any) -> Any:
+    """The httpx transport error a native Gemini stream client re-raised as its own type, else ``error``.
+
+    The Google plugin wraps every mid-stream ``httpx.HTTPError`` in ``GeminiAPIError(code="gemini_stream_error")``.
+    The plugin is not importable from core, so match its shape. API, safety and parse failures carry another
+    code, a status or no transport cause and come back unchanged; callers apply their own rules to the result,
+    so a ``LocalProtocolError`` stays as non-transient as a bare one."""
+    if (type(error).__name__ != "GeminiAPIError" or getattr(error, "code", None) != "gemini_stream_error"
+            or _status_of(error) is not None):
+        return error
+    import httpx
+    return error.__cause__ if isinstance(error.__cause__, httpx.TransportError) else error
+
+
 def reset_envelope(error: Any, body: Any) -> Any:
     """Recover sibling reset fields when the SDK exposed just the inner error of a 429."""
     if not isinstance(body, (dict, str)) or getattr(error, "status_code", None) != 429:

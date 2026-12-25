@@ -39,7 +39,7 @@ from agent.credential_pool_model_cooldowns import first_429_rotates, record_plan
 from agent.provider_error_resets import (
     body_reset, metadata_header, set_reset_from_retry_after, set_reset_from_unified_headers, set_reset_from_vendor_headers,
 )
-from agent.retry_utils import reset_delay_from_message, reset_envelope, retry_error_source
+from agent.retry_utils import reset_delay_from_message, reset_envelope, retry_error_source, stream_transport_source
 from agent.agent_runtime_helpers_placeholders import _INTERRUPTED_PLACEHOLDER
 from agent.primary_runtime_snapshot import _build_primary_runtime_snapshot, live_pool_entry
 from utils import base_url_host_matches, base_url_hostname, env_var_enabled, atomic_json_write
@@ -735,7 +735,7 @@ def try_recover_primary_transport(
 ) -> bool:
     """Rebuild the primary client once and retry after ``max_retries`` exhaust on a transient
     transport error. Skipped for aggregators (OpenRouter, Nous) that manage retries server-side."""
-    error_type = type(api_error).__name__
+    error_type = type(stream_transport_source(api_error)).__name__
     if agent._fallback_activated or error_type not in _TRANSIENT_TRANSPORT_ERRORS or agent._is_openrouter_url():
         return False
     # Portal OpenAI-wire traffic rides aggregator retry infra (skip), but Portal Claude on native
@@ -3004,8 +3004,8 @@ def _iter_pool_sockets(client: Any):
     walks mount transports and in-flight ``PoolRequest.connection`` objects (``_connections``
     is empty during checkout)."""
     try:
-        # Some SDK wrappers *are* the httpx client; fall through so mount-aware discovery runs.
-        http_client = getattr(client, "_client", None)
+        # ``_client`` (SDK clients), else ``_http`` (the Google plugin's native client), else it *is* the httpx client.
+        http_client = getattr(client, "_client", None) or getattr(client, "_http", None)
         pools = list(_iter_httpx_pools_with_owner(client if http_client is None else http_client))
     except Exception:
         return
