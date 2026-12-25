@@ -529,3 +529,85 @@ async def test_stop_clock_starts_at_the_signal_not_after_its_diagnostics(monkeyp
         await stops[0]
 
     assert seen["started_at"] - signalled_at < 0.1, "stop clock started after the signal diagnostics"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wedged", ["executor", "runtime-status"])
+async def test_signal_stop_with_a_wedged_executor_or_status_flush_ends_inside_the_launchd_leash(
+        monkeypatch, wedged):
+    """Independent review residual: at +56s either legacy two-second wait reaches the +58s watchdog.
+    Exercise a real blocked executor worker or a status flush that consumes its whole timeout; neither
+    may carry a launchd-timed stop past the shared signal-anchored deadline."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from gateway import status
+
+    runner = _full_stop_runner(monkeypatch, launchd=60.0, by_signal=True, live_agent=False)
+    release = threading.Event()
+    pool = None
+    if wedged == "executor":
+        started = threading.Event()
+        pool = ThreadPoolExecutor(max_workers=1)
+        runner._executor_lock = threading.Lock()
+        runner._housekeeping_executor = pool
+
+        def _block_worker():
+            started.set()
+            return release.wait(8.0)
+
+        blocked = pool.submit(_block_worker)
+        assert started.wait(1.0)
+
+        async def _flush_immediately(timeout: float = 2.0):
+            return True
+
+        monkeypatch.setattr(status, "flush_runtime_status_async", _flush_immediately)
+    else:
+        async def _flush_hits_its_bound(timeout: float = 2.0):
+            await asyncio.sleep(timeout)  # health: allow HX013 -- the blocked writer spends its bound
+            return False
+
+        monkeypatch.setattr(status, "flush_runtime_status_async", _flush_hits_its_bound)
+    try:
+        ctx = await _run_stop_already_spent(monkeypatch, runner, spent_s=56.0)
+    finally:
+        release.set()
+        if pool is not None:
+            blocked.result(timeout=2.0)
+            pool.shutdown(wait=True)
+
+    assert ctx.elapsed() < _LEASH_S, f"{wedged} wait ended at +{ctx.elapsed():.1f}s, past the watchdog"
+    assert _terminal_state_persisted(runner)
+
+
+@pytest.mark.asyncio
+async def test_watchdog_leash_starts_at_the_signal_before_slow_diagnostics(monkeypatch):
+    """Independent review residual: synchronous signal diagnostics count against launchd's ExitTimeOut.
+    The thread watchdog must receive the leash remaining from _stop_signal_at, not a fresh full leash."""
+    import time
+    import gateway.run as run_mod
+    import gateway.run_shutdown as shutdown_mod
+    import gateway.shutdown_forensics as forensics
+    from gateway import status
+    from gateway.run import GatewayRunner
+
+    monkeypatch.setattr(status, "consume_takeover_marker_for_self", lambda: False)
+    monkeypatch.setattr(status, "consume_planned_stop_marker_for_self", lambda: False)
+    monkeypatch.setattr(forensics, "snapshot_shutdown_context", lambda *a, **k: time.sleep(0.3))  # health: allow HX013 -- slow diagnostics are the behaviour
+    runner = _full_stop_runner(monkeypatch, launchd=60.0, by_signal=False, live_agent=False)
+    seen, stops = {}, []
+
+    def _capture_watchdog(delay_s, **kwargs):
+        seen["delay"] = delay_s
+        return kwargs["done_event"]
+
+    monkeypatch.setattr(shutdown_mod, "arm_shutdown_watchdog", _capture_watchdog)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(run_mod.asyncio, "create_task", stops.append)
+        run_mod._start_gateway_make_shutdown_signal_handler(runner, [False])(signal.SIGTERM)
+    from unittest.mock import patch
+    with patch("gateway.status.remove_pid_file"), patch("gateway.status.publish_runtime_status"):
+        await stops[0]
+
+    assert seen["delay"] == pytest.approx(_LEASH_S - 0.3, abs=0.15)
