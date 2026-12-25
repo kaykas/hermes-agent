@@ -23,12 +23,14 @@ from typing import Any, Callable, Dict, Optional
 from agent.i18n import t
 from gateway.config import PLATFORMS_WITHOUT_MESSAGING_INGRESS, Platform
 from gateway.restart import (
-    DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_SERVICE_RESTART_EXIT_CODE,
+    DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_SERVICE_RESTART_EXIT_CODE, effective_post_interrupt_grace,
     effective_stop_drain_timeout, effective_stop_watchdog_delay, resolve_cron_drain_budget
 )
 from gateway.run_common import _UNSET
 from gateway.run_runtime import interrupt_side_agents, managed_turn_count, stop_managed_turns
 from gateway.session_runtime_workers import uncounted_runtime_work_units, wedged_managed_turn_count
+from gateway.stop_budget import (
+    await_within_stop_budget, launchd_stop_deadline, run_in_daemon_thread, stop_clock_start, stop_wait_budget)
 from gateway.run_shutdown_home_notice import (
     HOME_NOTICE_MUTED,
     GatewayHomeShutdownNoticeMixin,
@@ -151,6 +153,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         # ones a restart counts as stuck. Taken before the interrupt, while each marker is still held.
         stuck_strikes: dict = dataclasses.field(default_factory=dict)
         drain_elapsed: float = 0.0
+        drain_timeout: Optional[float] = None
         # API-server runs still live when the adapters were released; the adapter map is empty by the
         # time the SessionDB close gate runs, so the count has to be taken before ``adapters.clear()``.
         api_live: int = 0
@@ -1177,7 +1180,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 self._run_housekeeping_in_executor(
                     self._run_release_in_profile_scope, self._cleanup_agent_resources, (agent,), session_key,
                 ),
-                timeout=self._CLEANUP_TIMEOUT_S,
+                timeout=stop_wait_budget(self, self._CLEANUP_TIMEOUT_S),
             )
         except TimeoutError:
             logger.warning(
@@ -1575,26 +1578,19 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
 
     @staticmethod
     async def _stop_kill_tool_subprocesses_off_loop(phase: str) -> list:
-        """Run _stop_kill_tool_subprocesses in a worker thread; returns cron job IDs marked interrupted.
+        """Run _stop_kill_tool_subprocesses off the loop; returns cron job IDs marked interrupted.
 
-        ``kill_all`` fans out into per-target ``kill_process`` calls that do blocking work
-        (registry checkpoint disk I/O, ``subprocess.run`` for systemd scopes, sandbox exec),
-        so running the sweep inline would monopolize the gateway event loop (#116327).
-        Offloaded with ``asyncio.to_thread`` — the loop's default executor, deliberately NOT
-        the gateway-owned ``self._executor``, which ``_stop_quiesce_and_close_session_dbs``
-        drains right after this phase. Phase order is preserved: callers await this before
-        cron notices / adapter teardown. If the surrounding stop task is cancelled while the
-        worker runs, the thread is left to finish on its own; the thread-based shutdown
-        watchdog remains the hard backstop.
+        ``kill_all`` does blocking per-target work (registry checkpoint I/O, ``subprocess.run``,
+        sandbox exec) that must not monopolize the loop (#116327). A daemon thread, NOT
+        ``self._executor`` (quiesced right after) nor the default executor (joined at exit), so a
+        sweep the stop budget stops awaiting is left to finish without holding the exit.
         """
-        return await asyncio.to_thread(
-            GatewayShutdownMixin._stop_kill_tool_subprocesses, phase
-        )
+        return await run_in_daemon_thread(GatewayShutdownMixin._stop_kill_tool_subprocesses, phase)
 
     async def _stop_begin_teardown(self, ctx: GatewayShutdownMixin._StopContext) -> None:
         """Flag teardown, stop room worker/watchdog, notify sessions."""
         logger.info("Stopping gateway%s...", " for restart" if self._restart_requested else "")
-        ctx.started_at = time.monotonic()
+        ctx.started_at = stop_clock_start(self)  # launchd's ExitTimeOut runs from the SIGTERM itself
         self._running = False
         self._clear_plugin_message_injector()
         self._draining = True
@@ -1697,6 +1693,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         reason = GatewayRunner._shutdown_interrupt_reason(self)
         self._interrupt_running_agents(reason)
         interrupt_grace_timeout = GatewayRunner._post_interrupt_grace_timeout(self)
+        interrupt_grace_timeout = effective_post_interrupt_grace(self, interrupt_grace_timeout, ctx.elapsed())
         loop = asyncio.get_running_loop()
         interrupt_deadline = loop.time() + interrupt_grace_timeout
         logger.info("Shutdown phase: allowing %.1fs for interrupted agents to unwind", interrupt_grace_timeout)
@@ -1715,13 +1712,14 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             logger.debug("Re-signaled interrupt for work still live at settle-window exit")
         # Kill tool subprocesses NOW: deferring past adapter/DB teardown risks the systemd cgroup SIGKILL.
         # Off-loop: the sweep does blocking kills that must not monopolize the event loop (#116327).
-        _interrupted_cron_jobs = await GatewayRunner._stop_kill_tool_subprocesses_off_loop("post-interrupt")
+        _interrupted_cron_jobs = await await_within_stop_budget(
+            self, GatewayRunner._stop_kill_tool_subprocesses_off_loop("post-interrupt"), "post-interrupt tool kill", default=[])
         logger.info("Shutdown phase: post-interrupt tool kill done at +%.2fs", ctx.elapsed())
         # Last window with the transport up (the cron worker's own notice arrives after teardown).
         with _log_suppressed(logging.DEBUG, "Cron interrupt notification failed: %s"):
             # The cron worker whose run we just killed will try to deliver its own "interrupted" notice, but
             # it gets there after the adapter teardown below and the message is lost (#82232).
-            await self._notify_interrupted_cron_jobs(_interrupted_cron_jobs)
+            await await_within_stop_budget(self, self._notify_interrupted_cron_jobs(_interrupted_cron_jobs), "cron interrupt notices")
         logger.info("Shutdown phase: cron interrupt notices done at +%.2fs", ctx.elapsed())
 
     async def _stop_finalize_agents_and_adapters(self, ctx: GatewayShutdownMixin._StopContext) -> None:
@@ -1796,7 +1794,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         self._shutdown_event.set()
         # Global catch-all subprocess kill (safe to repeat) for the graceful path and late respawns.
         # Off-loop: same blocking sweep as the post-interrupt kill (#116327).
-        await GatewayRunner._stop_kill_tool_subprocesses_off_loop("final-cleanup")
+        await await_within_stop_budget(self, GatewayRunner._stop_kill_tool_subprocesses_off_loop("final-cleanup"), "final tool kill")
         logger.info("Shutdown phase: final-cleanup tool kill done at +%.2fs", ctx.elapsed())
         # Reap the auxiliary-client cache: clients bound to dead worker-thread loops leak httpx transports.
         def _reap_aux_clients() -> None:
@@ -1959,7 +1957,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             "active_api_runs": self._active_api_run_count(),
             "active_deferred_agent_workers": ctx.deferred_count(),
             "restart_drain_timeout": self._restart_drain_timeout,
-            "effective_drain_timeout": effective_stop_drain_timeout(self),
+            "effective_drain_timeout": ctx.drain_timeout if ctx.drain_timeout is not None else effective_stop_drain_timeout(self),
             "launchd_exit_timeout_s": getattr(self, "_launchd_exit_timeout_s", None),
             "watchdog_delay_s": _effective_watchdog_leash(self),
             "phase_elapsed_s": ctx.elapsed() if ctx.started_at is not None else None,
@@ -1986,7 +1984,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             )
         with disarm_after_teardown(_watchdog_done, getattr(self, "_shutdown_event", None), owner=self):
             await GatewayRunner._stop_begin_teardown(self, ctx)
-            timeout = effective_stop_drain_timeout(self)
+            self._launchd_stop_deadline = launchd_stop_deadline(self, ctx.started_at or time.monotonic())
+            timeout = ctx.drain_timeout = effective_stop_drain_timeout(self, elapsed=ctx.elapsed())
             if timeout < self._restart_drain_timeout:
                 logger.warning(
                     "Shutdown drain capped to %.0fs (configured %.0fs) to fit the live launchd exit "

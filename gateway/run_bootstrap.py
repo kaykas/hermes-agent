@@ -228,6 +228,8 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
     planned_stop_seen = [False]
 
     def shutdown_signal_handler(received_signal=None):
+        if getattr(runner, "_stop_signal_at", None) is None:
+            runner._stop_signal_at = time.monotonic()  # launchd's ExitTimeOut clock starts here
         # Planned --replace takeover (sibling marked this PID): exit 0 so systemd won't revive us.
         def _takeover() -> bool:
             from gateway.status import consume_takeover_marker_for_self
@@ -686,19 +688,24 @@ async def _start_gateway_shutdown_tail(
     cron_stop.set()
     getattr(runner, "_cron_ticker_stop", cron_stop).set()  # off the runner: a warm-pool claim swaps all three live
     _stop_cron_provider(getattr(runner, "_cron_provider", cron_provider))
-    if not await _await_thread_exit(getattr(runner, "_cron_thread", cron_thread), timeout=_CRON_SHUTDOWN_DRAIN_TIMEOUT):
+    from gateway.stop_budget import stop_wait_budget
+
+    def _left(timeout: float) -> float:
+        return stop_wait_budget(runner, timeout, reserve=0.0)
+
+    if not await _await_thread_exit(getattr(runner, "_cron_thread", cron_thread), timeout=_left(_CRON_SHUTDOWN_DRAIN_TIMEOUT)):
         logger.warning("Cron ticker did not exit within %.0fs of shutdown — an in-flight "
                        "delivery may have been dropped.", _CRON_SHUTDOWN_DRAIN_TIMEOUT)
-    await _await_thread_exit(housekeeping_thread, timeout=_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT)
+    await _await_thread_exit(housekeeping_thread, timeout=_left(_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT))
 
     # Stop the planned-stop watcher (daemon=True so this is belt-and-suspenders).
     _planned_stop_watcher_stop.set()
-    _planned_stop_watcher_thread.join(timeout=2)
+    _planned_stop_watcher_thread.join(timeout=_left(2.0))
 
     # Never suppressed: a raise here is a real teardown failure (it once hid a changed signature,
     # leaving every MCP connection and the shared loop up while the gateway reported a clean exit).
     try:
-        await _shutdown_mcp_servers_nonblocking(config=getattr(runner, "config", None))
+        await _shutdown_mcp_servers_nonblocking(timeout=_left(5.0), config=getattr(runner, "config", None))
     except Exception:
         logger.warning("MCP shutdown failed; connections may be left open", exc_info=True)
 

@@ -9,6 +9,8 @@ import asyncio
 import logging
 from typing import Any, List, Optional
 
+from gateway.stop_budget import stop_wait_budget
+
 logger = logging.getLogger("gateway.run")
 
 
@@ -70,7 +72,7 @@ class GatewaySessionEndMixin:
         try:
             await asyncio.wait_for(
                 self._run_housekeeping_in_executor(self._run_release_in_profile_scope, _call, (), session_key),
-                timeout=self._FINALIZE_TIMEOUT_S,
+                timeout=stop_wait_budget(self, self._FINALIZE_TIMEOUT_S),
             )
         except TimeoutError:
             logger.warning(

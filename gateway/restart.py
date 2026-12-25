@@ -82,6 +82,12 @@ LAUNCHD_STOP_CLEANUP_RESERVE_S = 10.0
 # stack dump + os._exit actually land. The dump is normally sub-second; the
 # margin covers a slow disk, not a stderr pipe nobody reads (that blocks it).
 LAUNCHD_WATCHDOG_DUMP_MARGIN_S = 2.0
+# Kept back from the watchdog leash by every bounded wait of a launchd-timed stop (gateway/stop_budget):
+# it covers only the non-blocking tail after the last of them — executor quiesce result, SessionDB
+# close, exit markers and the 2s-bounded status flush. Measured over 89 logged stops: final tool kill
+# -> "Gateway stopped" took at most 0.17s. The multi-second phases (adapter teardown up to 21.8s, the
+# tool-kill sweep up to 30.8s, post-stop MCP 5s) are clamped to the deadline, not covered by this.
+LAUNCHD_STOP_TAIL_RESERVE_S = 3.0
 
 _LAUNCHD_EXIT_TIMEOUT_RE = re.compile(r"^\s*exit timeout\s*=\s*(\d+)\s*$", re.MULTILINE)
 
@@ -190,20 +196,42 @@ def resolve_launchd_capped_drain(
     return min(drain, max(budget - _seconds(cleanup_reserve_s), 0.0))
 
 
-def effective_stop_drain_timeout(runner: object) -> float:
+def effective_stop_drain_timeout(runner: object, *, elapsed: float = 0.0) -> float:
     """Drain budget for the stop in progress on ``runner``.
 
     Signal-driven stops under launchd are timed by launchd's live
     ``ExitTimeOut`` (``runner._launchd_exit_timeout_s``, set at boot);
     everything else — in-band SIGUSR1 restart after the turn, ``--replace``
-    takeover, tests — keeps the configured drain. Duck-typed and
-    getattr-guarded on purpose: shutdown-path tests drive ``_stop_impl``
-    from bare doubles that are not ``GatewayRunner`` instances.
+    takeover, tests — keeps the configured drain. ``elapsed`` is the stop
+    time already spent before the drain (launchd's clock started at SIGTERM),
+    so the drain still ends ``LAUNCHD_STOP_CLEANUP_RESERVE_S`` before the
+    budget. Duck-typed and getattr-guarded on purpose: shutdown-path tests
+    drive ``_stop_impl`` from bare doubles that are not ``GatewayRunner``
+    instances.
     """
     drain = getattr(runner, "_restart_drain_timeout", DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT)
     if not getattr(runner, "_stop_requested_by_signal", False):
         return drain
-    return resolve_launchd_capped_drain(drain, getattr(runner, "_launchd_exit_timeout_s", None))
+    return resolve_launchd_capped_drain(
+        drain, getattr(runner, "_launchd_exit_timeout_s", None),
+        cleanup_reserve_s=LAUNCHD_STOP_CLEANUP_RESERVE_S + _seconds(elapsed),
+    )
+
+
+def effective_post_interrupt_grace(runner: object, grace: float, elapsed: float) -> float:
+    """Unwind wait after interrupting agents, for the stop in progress on ``runner``.
+
+    Under a launchd-timed (signal-driven) stop the fixed grace must not run past
+    the watchdog leash (``ExitTimeOut - LAUNCHD_WATCHDOG_DUMP_MARGIN_S``) minus
+    ``LAUNCHD_STOP_TAIL_RESERVE_S`` for the teardown tail; ``elapsed`` is the
+    stop time spent so far. Everything else keeps ``grace`` unchanged.
+    """
+    if not getattr(runner, "_stop_requested_by_signal", False):
+        return _seconds(grace)
+    return resolve_launchd_capped_drain(
+        grace, getattr(runner, "_launchd_exit_timeout_s", None),
+        cleanup_reserve_s=LAUNCHD_WATCHDOG_DUMP_MARGIN_S + LAUNCHD_STOP_TAIL_RESERVE_S + _seconds(elapsed),
+    )
 
 
 def effective_stop_watchdog_delay(runner: object, watchdog_delay: float) -> float:
