@@ -47,7 +47,7 @@
       },
       "path": {
         "default": ".",
-        "description": "Directory or file to search in (default: current working directory)",
+        "description": "Always set an explicit absolute path to a verified project directory or narrower subdirectory. Never omit it or use the filesystem root, home directory, ~/.hermes, or ~/.openclaw; those broad roots are rejected. Narrow to the specific file or subdirectory that can contain the answer",
         "type": "string"
       },
       "pattern": {
