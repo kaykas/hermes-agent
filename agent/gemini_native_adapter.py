@@ -286,6 +286,20 @@ class GeminiAPIError(Exception):
         self.retry_after, self.details = retry_after, details or {}
 
 
+def _stream_transport_cause(error: BaseException) -> Optional[httpx.HTTPError]:
+    """Return the explicit transport cause of a Gemini stream wrapper.
+
+    API, safety, parse, and local protocol failures keep their original
+    classification instead of becoming transient connection retries.
+    """
+    if not isinstance(error, GeminiAPIError):
+        return None
+    if error.code != "gemini_stream_error" or error.status_code is not None:
+        return None
+    cause = error.__cause__
+    return cause if isinstance(cause, httpx.HTTPError) else None
+
+
 # ── OpenAI → Gemini request translation ──────────────────────────────────────
 def _text_of(item: Any) -> Optional[str]:
     """Text of an OpenAI content item (plain str or ``{"type": "text"}`` dict), else None."""

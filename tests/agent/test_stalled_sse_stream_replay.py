@@ -17,6 +17,7 @@ chunk-timeout interval (the stale window) of the last real chunk, well before th
 timeout.
 """
 import json
+import ssl
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,7 +32,8 @@ try:
     from agent import chat_completion_helpers as helpers
     from agent.agent_runtime_helpers import force_close_tcp_sockets
     from agent.gemini_native_adapter import GeminiNativeClient
-    from agent.process_bootstrap import build_keepalive_http_client
+    from agent.process_bootstrap import build_keepalive_http_client, close_shared_transports
+    from agent.ssl_verify import _stdlib_ssl_context_class, resolve_httpx_verify
 except ModuleNotFoundError:
     run_agent = None
 
@@ -71,8 +73,9 @@ class _ArgonReplayServer:
     requests replay the whole transcript.
     """
 
-    def __init__(self, stall_after: int):
+    def __init__(self, stall_after: int, *, chunked: bool = False, tls_cert_key=None):
         self.stall_after = stall_after
+        self.chunked = chunked
         self.requests: list[dict] = []
         self.release = threading.Event()
         self.stalling = threading.Event()  # request #1 reached its keepalive-only phase
@@ -84,6 +87,11 @@ class _ArgonReplayServer:
 
             def log_message(self, *_a):
                 pass
+
+            def do_GET(self):
+                self.send_response(404)
+                self.send_header("content-length", "0")
+                self.end_headers()
 
             def do_POST(self):
                 n = int(self.headers.get("content-length", 0))
@@ -97,29 +105,46 @@ class _ArgonReplayServer:
                 stalled = len(server.requests) == 1
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
+                if server.chunked:
+                    self.send_header("transfer-encoding", "chunked")
                 self.send_header("connection", "close")  # the body ends at EOF, as Google's SSE does
                 self.end_headers()
                 self.close_connection = True
                 frames = ARGON_TRANSCRIPT[: server.stall_after] if stalled else ARGON_TRANSCRIPT
+
+                def write(data):
+                    if server.chunked:
+                        self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+                    else:
+                        self.wfile.write(data)
+                    self.wfile.flush()
+
                 try:
                     for frame in frames:
-                        self.wfile.write(f"data: {json.dumps(frame)}\r\n\r\n".encode())
-                        self.wfile.flush()
+                        write(f"data: {json.dumps(frame)}\r\n\r\n".encode())
                         server.last_data_sent_at = time.time()
                     if not stalled:
+                        if server.chunked:
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
                         return
                     # Hung completion: keepalives only, bounded so teardown never hangs.
                     server.stalling.set()
                     while not server.release.wait(timeout=0.25):
-                        self.wfile.write(b": keepalive\r\n\r\n")
-                        self.wfile.flush()
+                        write(b": keepalive\r\n\r\n")
                 except OSError:
                     pass  # the client aborted the stalled attempt (expected)
 
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.http.daemon_threads = True
+        scheme = "http"
+        if tls_cert_key is not None:
+            context = _stdlib_ssl_context_class()(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*tls_cert_key)
+            self.http.socket = context.wrap_socket(self.http.socket, server_side=True)
+            scheme = "https"
         threading.Thread(target=lambda: self.http.serve_forever(poll_interval=0.05), daemon=True).start()
-        self.base_url = f"http://127.0.0.1:{self.http.server_address[1]}/v1beta"
+        self.base_url = f"{scheme}://127.0.0.1:{self.http.server_address[1]}/v1beta"
 
     def close(self):
         self.release.set()
@@ -143,7 +168,7 @@ def argon_home(tmp_path, monkeypatch):
     return home
 
 
-def _argon_agent(base_url: str, shown: list[str] | None = None):
+def _argon_agent(base_url: str, shown: list[str] | None = None, ca_bundle=None):
     agent = run_agent.AIAgent(
         api_key="test-key", base_url=base_url, model=MODEL, provider="gemini",
         platform="cli",  # worker thread + monitor thread, the gateway shape
@@ -158,8 +183,9 @@ def _argon_agent(base_url: str, shown: list[str] | None = None):
     def _native_request_client(**_kwargs):
         # The production builder (``_gemini_native_client``) only fires for a Google host;
         # this builds the same client on the same keepalive transport for the loopback replay.
+        verify = resolve_httpx_verify(ca_bundle=str(ca_bundle)) if ca_bundle is not None else True
         client = GeminiNativeClient(api_key="test-key", base_url=base_url,
-                                    http_client=build_keepalive_http_client(base_url))
+                                    http_client=build_keepalive_http_client(base_url, verify=verify))
         built.append(client)
         return client
 
@@ -167,8 +193,8 @@ def _argon_agent(base_url: str, shown: list[str] | None = None):
     return agent, built
 
 
-def _replay(server: _ArgonReplayServer, shown: list[str] | None = None):
-    agent, built = _argon_agent(server.base_url, shown)
+def _replay(server: _ArgonReplayServer, shown: list[str] | None = None, ca_bundle=None):
+    agent, built = _argon_agent(server.base_url, shown, ca_bundle=ca_bundle)
     started = time.time()
     outcome: dict = {}
     try:
@@ -194,6 +220,28 @@ def stalled_before_first_chunk():
     server = _ArgonReplayServer(stall_after=0)
     yield server
     server.close()
+
+
+@pytest.fixture
+def stalled_chunked_before_first_chunk():
+    server = _ArgonReplayServer(stall_after=0, chunked=True)
+    yield server
+    server.close()
+
+
+@pytest.fixture
+def stalled_tls_before_first_chunk(tmp_path, monkeypatch):
+    from tests.fakes.providers.gemini_native import _write_tls_material
+
+    ca_pem, cert_pem, key_pem = _write_tls_material(tmp_path / "argon-tls")
+    server = _ArgonReplayServer(stall_after=0, chunked=True, tls_cert_key=(cert_pem, key_pem))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    close_shared_transports()
+    try:
+        yield server, ca_pem
+    finally:
+        close_shared_transports()
+        server.close()
 
 
 # ── the resolved window for argon ──────────────────────────────────────────────
@@ -274,6 +322,25 @@ def test_stall_before_first_chunk_aborts_and_reconnects_within_one_interval(argo
     assert outcome["elapsed"] <= STALE_WINDOW + ABORT_TOLERANCE, (
         f"stall before the first chunk took {outcome['elapsed']:.2f}s to recover; "
         f"the chunk-timeout interval is {STALE_WINDOW:.0f}s")
+    assert outcome["response"].choices[0].message.content == (
+        "Looking at the stack trace, the watchdog fires after the stale window.")
+
+
+def test_chunked_http_stall_before_first_chunk_reconnects(argon_home, stalled_chunked_before_first_chunk):
+    outcome = _replay(stalled_chunked_before_first_chunk)
+    assert "error" not in outcome, f"requests={len(stalled_chunked_before_first_chunk.requests)} error={outcome.get('error')!r}"
+    assert len(stalled_chunked_before_first_chunk.requests) == 2
+    assert outcome["elapsed"] <= STALE_WINDOW + ABORT_TOLERANCE
+    assert outcome["response"].choices[0].message.content == (
+        "Looking at the stack trace, the watchdog fires after the stale window.")
+
+
+def test_tls_stall_before_first_chunk_reconnects(argon_home, stalled_tls_before_first_chunk):
+    server, ca_pem = stalled_tls_before_first_chunk
+    outcome = _replay(server, ca_bundle=ca_pem)
+    assert "error" not in outcome, f"requests={len(server.requests)} error={outcome.get('error')!r}"
+    assert len(server.requests) == 2
+    assert outcome["elapsed"] <= STALE_WINDOW + ABORT_TOLERANCE
     assert outcome["response"].choices[0].message.content == (
         "Looking at the stack trace, the watchdog fires after the stale window.")
 

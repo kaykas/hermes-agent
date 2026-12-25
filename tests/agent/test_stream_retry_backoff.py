@@ -8,6 +8,7 @@ import httpx
 import pytest
 
 from agent import chat_completion_helpers as cch
+from agent.gemini_native_adapter import GeminiAPIError
 
 
 def _bare_call(agent):
@@ -61,3 +62,35 @@ def test_backoff_wait_returns_immediately_on_interrupt():
     start = time.monotonic()
     call._retry_after_drop(httpx.ConnectError("x"), 5, 10, mid_tool_call=False, reason="t")
     assert time.monotonic() - start < 1.0
+
+
+def test_wrapped_gemini_transport_drop_retries_before_delivery():
+    call = _bare_call(_agent())
+    error = GeminiAPIError("stream reset", code="gemini_stream_error")
+    error.__cause__ = httpx.ReadError("reset")
+    with patch.object(cch, "_wait_stream_retry_backoff", lambda *a: True):
+        assert call._handle_stream_error(error, 0, max_retries=1) is True
+    assert "error" not in call.result
+
+
+@pytest.mark.parametrize("error", [
+    GeminiAPIError("blocked", code="gemini_prompt_blocked"),
+    GeminiAPIError("bad request", code="gemini_http_400", status_code=400),
+    GeminiAPIError("stream failed", code="gemini_stream_error"),
+])
+def test_unrelated_gemini_errors_do_not_retry(error):
+    call = _bare_call(_agent())
+    call._maybe_disable_streaming = MagicMock()
+    call._unmask_server_error_with_nonstreaming = MagicMock(return_value=False)
+    assert call._handle_stream_error(error, 0, max_retries=1) is False
+    assert call.result["error"] is error
+
+
+def test_wrapped_gemini_local_protocol_error_does_not_retry():
+    call = _bare_call(_agent())
+    call._maybe_disable_streaming = MagicMock()
+    call._unmask_server_error_with_nonstreaming = MagicMock(return_value=False)
+    error = GeminiAPIError("bad local request", code="gemini_stream_error")
+    error.__cause__ = httpx.LocalProtocolError("bad local request")
+    assert call._handle_stream_error(error, 0, max_retries=1) is False
+    assert call.result["error"] is error
