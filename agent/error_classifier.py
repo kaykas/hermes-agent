@@ -36,8 +36,20 @@ PROVIDER_STREAM_NON_JSON_ERROR_CODE = "provider_stream_non_json_data"
 PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE = "provider_stream_empty_frame"
 
 
-# ── Error taxonomy ──────────────────────────────────────────────────────
+def _stream_transport_cause(error: BaseException, httpx: Any):
+    """Return a Google plugin stream wrapper's explicit transport cause.
 
+    The external plugin is optional, so classify its public error shape rather than
+    importing it. API, safety, parse, and local protocol failures keep their original
+    classification instead of becoming transient connection retries.
+    """
+    if getattr(error, "code", None) != "gemini_stream_error" or getattr(error, "status_code", None) is not None:
+        return None
+    cause = error.__cause__
+    return cause if isinstance(cause, httpx.HTTPError) else None
+
+
+# ── Error taxonomy ──────────────────────────────────────────────────────
 class FailoverReason(enum.Enum):
     """Why an API call failed — determines recovery strategy."""
     auth = "auth"                        # Transient auth (401/403) — refresh/rotate

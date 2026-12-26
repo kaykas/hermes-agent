@@ -9,6 +9,7 @@ children no longer holds N TLS socket sets to the same provider.
 import ssl
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import certifi
 import httpx
@@ -156,6 +157,8 @@ def test_force_close_only_touches_owning_clients_inflight_sockets(no_proxy_env, 
         assert resp.status_code == 200
         assert list(_iter_pool_sockets(a)) == []
         assert len(list(_iter_pool_sockets(b))) == 1
+        # The external Google native client keeps this same httpx client on _http.
+        assert len(list(_iter_pool_sockets(SimpleNamespace(_http=b)))) == 1
     a.close()
     b.close()
 
