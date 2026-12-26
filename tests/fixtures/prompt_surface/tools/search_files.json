@@ -43,7 +43,7 @@
       },
       "path": {
         "default": ".",
-        "description": "Directory or file to search in.",
+        "description": "Always set an explicit absolute path to a verified project directory or narrower subdirectory. Never omit it. Avoid broad filesystem-root, home-directory, and shared agent state-store searches. For a content search directly at home, set file_glob to a narrow file pattern. Narrow to the specific file or subdirectory that can contain the answer",
         "type": "string"
       },
       "pattern": {
