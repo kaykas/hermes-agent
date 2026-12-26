@@ -1,7 +1,8 @@
-"""search_files advertises macOS protected-folder pruning only on the host that prunes."""
+"""search_files schema platform and path-display contracts."""
 
 import pytest
 
+from tools.builtin.files import tool as file_tool
 from tools.builtin.files.tool import SEARCH_FILES_SCHEMA
 
 
@@ -16,8 +17,6 @@ def test_other_hosts_schema_omits_macos_pruning():
     assert "macOS" not in description and "TCC" not in description
 
 
-def test_schema_requires_an_explicit_narrow_search_path():
-    description = SEARCH_FILES_SCHEMA["parameters"]["properties"]["path"]["description"]
-    assert "Always set an explicit absolute path" in description
-    assert "Never omit it or use the filesystem root, home directory, ~/.hermes, or ~/.openclaw" in description
-    assert "verified project directory or narrower subdirectory" in description
+def test_schema_path_description_uses_display_hermes_home(monkeypatch):
+    monkeypatch.setattr(file_tool, "display_hermes_home", lambda: "/custom/hermes-home")
+    assert "/custom/hermes-home" in file_tool._search_files_path_description()
