@@ -125,6 +125,13 @@ def test_effective_drain_capped_only_for_signal_stops_under_launchd():
     assert effective_stop_watchdog_delay(signal_stop, leash) < 60.0 < leash
 
 
+def test_boolean_launchd_budget_is_not_a_one_second_deadline():
+    signal_stop = _runner(drain=180.0, launchd=True, by_signal=True)
+    leash = resolve_shutdown_watchdog_delay(effective_stop_drain_timeout(signal_stop))
+    assert effective_stop_drain_timeout(signal_stop) == 180.0
+    assert effective_stop_watchdog_delay(signal_stop, leash) == leash
+
+
 @pytest.mark.parametrize("takeover", [False, True])
 def test_sigterm_handler_marks_stop_as_signal_driven_unless_planned_takeover(monkeypatch, takeover):
     import gateway.run as run_mod
@@ -535,14 +542,15 @@ async def test_stop_clock_starts_at_the_signal_not_after_its_diagnostics(monkeyp
 async def test_signal_stop_with_a_wedged_executor_or_status_flush_ends_inside_the_launchd_leash(
         monkeypatch, wedged):
     """Independent review residual: at +56s either legacy two-second wait reaches the +58s watchdog.
-    Exercise a real blocked executor worker or a status flush that consumes its whole timeout; neither
-    may carry a launchd-timed stop past the shared signal-anchored deadline."""
+    Exercise a real blocked executor worker or inspect the exact late status-flush budget; neither may
+    carry a launchd-timed stop past the shared signal-anchored deadline."""
     import threading
     from concurrent.futures import ThreadPoolExecutor
     from gateway import status
 
     runner = _full_stop_runner(monkeypatch, launchd=60.0, by_signal=True, live_agent=False)
     release = threading.Event()
+    flush_timeouts = []
     pool = None
     if wedged == "executor":
         started = threading.Event()
@@ -563,7 +571,7 @@ async def test_signal_stop_with_a_wedged_executor_or_status_flush_ends_inside_th
         monkeypatch.setattr(status, "flush_runtime_status_async", _flush_immediately)
     else:
         async def _flush_hits_its_bound(timeout: float = 2.0):
-            await asyncio.sleep(timeout)  # health: allow HX013 -- the blocked writer spends its bound
+            flush_timeouts.append(timeout)
             return False
 
         monkeypatch.setattr(status, "flush_runtime_status_async", _flush_hits_its_bound)
@@ -577,6 +585,9 @@ async def test_signal_stop_with_a_wedged_executor_or_status_flush_ends_inside_th
 
     assert ctx.elapsed() < _LEASH_S, f"{wedged} wait ended at +{ctx.elapsed():.1f}s, past the watchdog"
     assert _terminal_state_persisted(runner)
+    if wedged == "runtime-status":
+        assert len(flush_timeouts) == 1
+        assert 0.0 <= flush_timeouts[0] <= 1.0
 
 
 @pytest.mark.asyncio
@@ -682,3 +693,21 @@ def test_late_executor_and_ledger_waits_keep_only_their_explicit_tail_reserves(m
 
     assert 0.0 < seen["executor"] <= 0.8
     assert 0.0 < seen["ledger"] <= 1.3
+
+
+def test_non_launchd_executor_quiesce_timeout_is_never_negative(monkeypatch):
+    from gateway.run import GatewayRunner
+
+    runner = _full_stop_runner(monkeypatch, launchd=None, by_signal=False, live_agent=False)
+    seen = {}
+
+    def _executor_quiesced(self, drain_timeout):
+        seen["executor"] = drain_timeout
+        return 0
+
+    monkeypatch.setattr(GatewayRunner, "_shutdown_executor", _executor_quiesced)
+    monkeypatch.setattr(GatewayRunner, "_delegation_ledger_ops_live", lambda _budget: 0)
+
+    GatewayRunner._stop_quiesce_and_close_session_dbs(runner, 0.01, _stop_ctx(120.0))
+
+    assert seen["executor"] == 0.0

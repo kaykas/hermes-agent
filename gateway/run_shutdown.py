@@ -1826,7 +1826,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         # #101064. The wait is bounded and clamped to what is left of the shutdown watchdog leash (minus a
         # second for the close itself), so a stuck worker can never cost us the post-close cleanup window
         # (#82161).
-        _exec_quiesce_budget = stop_wait_budget(self, min(_EXECUTOR_QUIESCE_TIMEOUT, resolve_shutdown_watchdog_delay(timeout) - ctx.elapsed() - 1.0), reserve=1.0)
+        _exec_quiesce_budget = stop_wait_budget(self, min(_EXECUTOR_QUIESCE_TIMEOUT, max(0.0, resolve_shutdown_watchdog_delay(timeout) - ctx.elapsed() - 1.0)), reserve=1.0)
         _exec_live = GatewayRunner._shutdown_executor(self, drain_timeout=_exec_quiesce_budget)
         if _exec_live:
             # A live worker may be mid-write (the #101093 corruption sequence): skip the close and let
@@ -1936,7 +1936,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             budget = getattr(self, "_launchd_exit_timeout_s", None)
             signal_stop = getattr(self, "_stop_requested_by_signal", False)
             if signal_stop and isinstance(budget, (int, float)) and not isinstance(budget, bool) and budget > 0:
-                flush_timeout = stop_wait_budget(self, max(0.0, min(flush_timeout, budget - ctx.elapsed())), reserve=0.1)
+                flush_timeout = stop_wait_budget(self, max(0.0, min(flush_timeout, budget - ctx.elapsed())), reserve=1.0)
             if not await flush_runtime_status_async(timeout=flush_timeout):
                 logger.warning("Timed out flushing terminal gateway runtime status")
         except Exception:

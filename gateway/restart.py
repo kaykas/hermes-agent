@@ -190,7 +190,7 @@ def resolve_launchd_capped_drain(
     """
 
     drain = _seconds(drain_timeout)
-    budget = _seconds(launchd_exit_timeout_s)  # None / non-numeric → 0.0 → no budget applies
+    budget = 0.0 if isinstance(launchd_exit_timeout_s, bool) else _seconds(launchd_exit_timeout_s)
     if budget <= 0.0:
         return drain
     return min(drain, max(budget - _seconds(cleanup_reserve_s), 0.0))
