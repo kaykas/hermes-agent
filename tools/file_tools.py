@@ -1334,9 +1334,9 @@ SEARCH_FILES_SCHEMA = {
                 "type": "string",
                 "description": (
                     "Always set an explicit absolute path to a verified project directory or narrower subdirectory. "
-                    "Never omit it. Filesystem-root, home-directory, and shared agent state-store searches are "
-                    "rejected, except a content search directly at home with file_glob. Narrow to the specific "
-                    "file or subdirectory that can contain the answer"
+                    "Never omit it. Avoid broad filesystem-root, home-directory, and shared agent state-store "
+                    "searches. For a content search directly at home, set file_glob to a narrow file pattern. "
+                    "Narrow to the specific file or subdirectory that can contain the answer"
                 ),
                 "default": ".",
             },

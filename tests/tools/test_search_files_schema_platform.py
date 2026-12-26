@@ -38,4 +38,5 @@ def test_registered_schema_path_contract_is_profile_invariant(tmp_path):
     path_desc = params["properties"]["path"]["description"]
     assert "~/.hermes" not in path_desc and "~/.openclaw" not in path_desc
     assert "profiles/alpha" not in path_desc
+    assert "rejected" not in path_desc
     assert "file_glob" in params["properties"] and "file_glob" in path_desc
