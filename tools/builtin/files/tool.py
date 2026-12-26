@@ -1533,7 +1533,16 @@ SEARCH_FILES_SCHEMA = {
         "properties": {
             "pattern": {"type": "string", "description": "Regex pattern for content search, or glob pattern (e.g., '*.py') for file search. File globs take no regex syntax (|, \\d, ^, $); use '*.{yml,yaml}' for alternatives"},
             "target": {"type": "string", "enum": ["content", "files"], "description": "'content' searches inside file contents, 'files' searches for files by name", "default": "content"},
-            "path": {"type": "string", "description": "Directory or file to search in (default: current working directory)", "default": "."},
+            "path": {
+                "type": "string",
+                "description": (
+                    "Always set an explicit absolute path to a verified project directory or narrower subdirectory. "
+                    "Never omit it. Filesystem-root, home-directory, and shared agent state-store searches are "
+                    "rejected, except a content search directly at home with file_glob. Narrow to the specific "
+                    "file or subdirectory that can contain the answer"
+                ),
+                "default": ".",
+            },
             "file_glob": {"type": "string", "description": "Filter files by pattern in grep mode (e.g., '*.py' to only search Python files)"},
             "limit": {"type": "integer", "description": "Maximum number of results to return (default: 50)", "default": 50},
             "offset": {"type": "integer", "description": "Skip first N results for pagination (default: 0)", "default": 0},
