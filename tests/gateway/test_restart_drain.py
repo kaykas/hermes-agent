@@ -294,7 +294,7 @@ async def test_a_forced_restart_that_fails_before_the_stop_gives_the_drain_budge
 async def test_a_planned_stop_after_a_failed_service_restart_exits_cleanly(monkeypatch):
     """The failed restart's plan is dropped with it: a later plain stop does not exit 75, which would
     have the service manager relaunch a gateway the operator stopped."""
-    from gateway.run_shutdown import _resolve_gateway_exit_verdict
+    from gateway.restart import _resolve_gateway_exit_verdict
 
     runner, _adapter = make_restart_runner()
     runner._scale_to_zero_status = MagicMock()

@@ -803,6 +803,7 @@ async def test_cron_timeout_warning_uses_clamped_budget(monkeypatch, caplog):
     import logging
     import threading
     import time
+    import gateway.restart as restart_mod
     import gateway.run as run_mod
     from gateway.run_bootstrap import _start_gateway_shutdown_tail
 
@@ -819,7 +820,7 @@ async def test_cron_timeout_warning_uses_clamped_budget(monkeypatch, caplog):
     monkeypatch.setattr(run_mod, "_shutdown_mcp_servers_nonblocking", _noop_async)
     monkeypatch.setattr(run_mod, "_best_effort", lambda _fn: None)
     monkeypatch.setattr(run_mod, "_stop_cron_provider", lambda _provider: None)
-    monkeypatch.setattr(run_mod, "_resolve_gateway_exit_verdict", lambda _runner, _signalled: True)
+    monkeypatch.setattr(restart_mod, "_resolve_gateway_exit_verdict", lambda _runner, _signalled: True)
     runner = SimpleNamespace(_launchd_stop_deadline=time.monotonic() - 1.0)
     finished = threading.Thread(target=lambda: None)
     finished.start()
