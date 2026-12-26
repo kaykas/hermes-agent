@@ -729,7 +729,7 @@ async def test_outer_cancellation_cancels_and_detaches_budgeted_awaitable(monkey
         nonlocal inner_task
         inner_task = asyncio.current_task()
         started.set()
-        await asyncio.sleep(60.0)
+        await asyncio.Event().wait()
 
     monkeypatch.setattr(async_utils, "consume_detached_task_result", detached.append)
     outer = asyncio.create_task(await_within_stop_budget(runner, _inner(), "outer-cancellation"))
@@ -757,7 +757,7 @@ async def test_cleanup_timeout_warning_uses_clamped_budget(caplog):
     from gateway.run import GatewayRunner
 
     async def _wedged(*_args):
-        await asyncio.sleep(60.0)
+        await asyncio.Event().wait()
 
     runner = SimpleNamespace(
         _CLEANUP_TIMEOUT_S=30.0,
@@ -780,7 +780,7 @@ async def test_finalize_timeout_warning_uses_clamped_budget(caplog):
     from gateway.run import GatewayRunner
 
     async def _wedged(*_args):
-        await asyncio.sleep(60.0)
+        await asyncio.Event().wait()
 
     runner = SimpleNamespace(
         _FINALIZE_TIMEOUT_S=10.0,
