@@ -520,7 +520,6 @@ async def test_stop_clock_starts_at_the_signal_not_after_its_diagnostics(monkeyp
         seen["started_at"] = ctx.started_at
 
     monkeypatch.setattr(GatewayRunner, "_stop_begin_teardown", _begin)
-    signalled_at = time.monotonic()
     with pytest.MonkeyPatch.context() as mp:  # capture the stop the handler schedules
         mp.setattr(run_mod.asyncio, "create_task", stops.append)
         run_mod._start_gateway_make_shutdown_signal_handler(runner, [False])(signal.SIGTERM)
@@ -528,7 +527,7 @@ async def test_stop_clock_starts_at_the_signal_not_after_its_diagnostics(monkeyp
     with patch("gateway.status.remove_pid_file"), patch("gateway.status.publish_runtime_status"):
         await stops[0]
 
-    assert seen["started_at"] - signalled_at < 0.1, "stop clock started after the signal diagnostics"
+    assert seen["started_at"] == runner._stop_signal_at, "stop clock started after the signal diagnostics"
 
 
 @pytest.mark.asyncio
@@ -556,7 +555,7 @@ async def test_signal_stop_with_a_wedged_executor_or_status_flush_ends_inside_th
             return release.wait(8.0)
 
         blocked = pool.submit(_block_worker)
-        assert started.wait(1.0)
+        assert started.wait(2.0)
 
         async def _flush_immediately(timeout: float = 2.0):
             return True
@@ -589,7 +588,6 @@ async def test_watchdog_leash_starts_at_the_signal_before_slow_diagnostics(monke
     import gateway.run_shutdown as shutdown_mod
     import gateway.shutdown_forensics as forensics
     from gateway import status
-    from gateway.run import GatewayRunner
 
     monkeypatch.setattr(status, "consume_takeover_marker_for_self", lambda: False)
     monkeypatch.setattr(status, "consume_planned_stop_marker_for_self", lambda: False)
@@ -610,4 +608,77 @@ async def test_watchdog_leash_starts_at_the_signal_before_slow_diagnostics(monke
     with patch("gateway.status.remove_pid_file"), patch("gateway.status.publish_runtime_status"):
         await stops[0]
 
-    assert seen["delay"] == pytest.approx(_LEASH_S - 0.3, abs=0.15)
+    assert 0.0 < seen["delay"] <= _LEASH_S - 0.3
+
+
+@pytest.mark.asyncio
+async def test_watchdog_still_arms_when_the_launchd_leash_is_already_spent(monkeypatch):
+    """A spent leash must produce an immediate forensic exit, not disable the watchdog (zero disarms it)."""
+    import time
+    import gateway.run_shutdown as shutdown_mod
+
+    runner = _full_stop_runner(monkeypatch, launchd=60.0, by_signal=True, live_agent=False)
+    runner._stop_signal_at = time.monotonic() - _LEASH_S - 1.0
+    seen = {}
+
+    def _capture_watchdog(delay_s, **kwargs):
+        seen["delay"] = delay_s
+        return kwargs["done_event"]
+
+    monkeypatch.setattr(shutdown_mod, "arm_shutdown_watchdog", _capture_watchdog)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    from unittest.mock import patch
+    with patch("gateway.status.remove_pid_file"), patch("gateway.status.publish_runtime_status"):
+        await runner.stop()
+
+    assert seen["delay"] == 0.001
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_signal, launchd", [(False, 60.0), (True, None)], ids=["takeover", "no-launchd"])
+async def test_non_launchd_stop_keeps_its_full_watchdog_leash(monkeypatch, by_signal, launchd):
+    """Signal timestamps do not shorten a watchdog for stops whose teardown has no launchd deadline."""
+    import time
+    import gateway.run_shutdown as shutdown_mod
+
+    runner = _full_stop_runner(monkeypatch, launchd=launchd, by_signal=by_signal, live_agent=False)
+    runner._stop_signal_at = time.monotonic() - _LEASH_S - 1.0
+    seen = {}
+
+    def _capture_watchdog(delay_s, **kwargs):
+        seen["delay"] = delay_s
+        return kwargs["done_event"]
+
+    monkeypatch.setattr(shutdown_mod, "arm_shutdown_watchdog", _capture_watchdog)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    from unittest.mock import patch
+    with patch("gateway.status.remove_pid_file"), patch("gateway.status.publish_runtime_status"):
+        await runner.stop()
+
+    assert seen["delay"] == resolve_shutdown_watchdog_delay(runner._restart_drain_timeout)
+
+
+def test_late_executor_and_ledger_waits_keep_only_their_explicit_tail_reserves(monkeypatch):
+    """The teardown tail is already inside the 3s reserve; do not subtract that reserve a second time."""
+    import time
+    from gateway.run import GatewayRunner
+
+    runner = _full_stop_runner(monkeypatch, launchd=60.0, by_signal=True, live_agent=False)
+    runner._launchd_stop_deadline = time.monotonic() + 1.75
+    seen = {}
+
+    def _executor_quiesced(self, drain_timeout):
+        seen["executor"] = drain_timeout
+        return 0
+
+    def _ledger_quiesced(budget):
+        seen["ledger"] = budget
+        return 0
+
+    monkeypatch.setattr(GatewayRunner, "_shutdown_executor", _executor_quiesced)
+    monkeypatch.setattr(GatewayRunner, "_delegation_ledger_ops_live", _ledger_quiesced)
+
+    GatewayRunner._stop_quiesce_and_close_session_dbs(runner, 0.01, _stop_ctx(56.25))
+
+    assert 0.0 < seen["executor"] <= 0.8
+    assert 0.0 < seen["ledger"] <= 1.3

@@ -1826,9 +1826,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         # #101064. The wait is bounded and clamped to what is left of the shutdown watchdog leash (minus a
         # second for the close itself), so a stuck worker can never cost us the post-close cleanup window
         # (#82161).
-        _exec_quiesce_budget = max(
-            0.0, stop_wait_budget(self, min(_EXECUTOR_QUIESCE_TIMEOUT, resolve_shutdown_watchdog_delay(timeout) - ctx.elapsed() - 1.0)),
-        )
+        _exec_quiesce_budget = stop_wait_budget(self, min(_EXECUTOR_QUIESCE_TIMEOUT, resolve_shutdown_watchdog_delay(timeout) - ctx.elapsed() - 1.0), reserve=1.0)
         _exec_live = GatewayRunner._shutdown_executor(self, drain_timeout=_exec_quiesce_budget)
         if _exec_live:
             # A live worker may be mid-write (the #101093 corruption sequence): skip the close and let
@@ -1850,7 +1848,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         _cron_live = self._active_cron_job_count()
         _api_live = ctx.api_live
         _api_worker_live = self._active_api_worker_count()
-        _deferred_live = ctx.deferred_count() + managed_turn_count(self) + GatewayRunner._delegation_ledger_ops_live(resolve_shutdown_watchdog_delay(timeout) - ctx.elapsed() - 1.0)  # + authority turns/mutations, ledger writes
+        _deferred_live = ctx.deferred_count() + managed_turn_count(self) + GatewayRunner._delegation_ledger_ops_live(stop_wait_budget(self, max(0.0, resolve_shutdown_watchdog_delay(timeout) - ctx.elapsed() - 1.0), reserve=0.5))  # + authority turns/mutations, ledger writes
         if _cron_live or _api_live or _api_worker_live or _deferred_live:
             logger.warning(
                 "Shutdown phase: %d cron job(s) / %d API-server run(s) / %d API-server worker(s) / "
@@ -1937,8 +1935,8 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             flush_timeout = 2.0
             budget = getattr(self, "_launchd_exit_timeout_s", None)
             signal_stop = getattr(self, "_stop_requested_by_signal", False)
-            if signal_stop and isinstance(budget, (int, float)) and budget > 0:
-                flush_timeout = stop_wait_budget(self, max(0.0, min(flush_timeout, budget - ctx.elapsed())))
+            if signal_stop and isinstance(budget, (int, float)) and not isinstance(budget, bool) and budget > 0:
+                flush_timeout = stop_wait_budget(self, max(0.0, min(flush_timeout, budget - ctx.elapsed())), reserve=0.1)
             if not await flush_runtime_status_async(timeout=flush_timeout):
                 logger.warning("Timed out flushing terminal gateway runtime status")
         except Exception:
@@ -1978,10 +1976,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             deferred_count=getattr(self, "_active_deferred_agent_worker_count", lambda: 0)
         )
         if not os.environ.get("PYTEST_CURRENT_TEST"):
-            arm_shutdown_watchdog(
-                max(0.0, min(_effective_watchdog_leash(self), stop_clock_start(self) + _effective_watchdog_leash(self) - time.monotonic())), done_event=_watchdog_done,
-                snapshot_fn=lambda: GatewayRunner._shutdown_watchdog_snapshot(self, ctx), exit_code=1,
-            )
+            _stop_started_at = stop_clock_start(self)
+            _watchdog_leash = _effective_watchdog_leash(self)
+            _watchdog_delay = max(0.001, min(_watchdog_leash, _stop_started_at + _watchdog_leash - time.monotonic())) if launchd_stop_deadline(self, _stop_started_at) is not None else _watchdog_leash  # zero would disarm an exhausted watchdog
+            arm_shutdown_watchdog(_watchdog_delay, done_event=_watchdog_done, snapshot_fn=lambda: GatewayRunner._shutdown_watchdog_snapshot(self, ctx), exit_code=1)
         with disarm_after_teardown(_watchdog_done, getattr(self, "_shutdown_event", None), owner=self):
             await GatewayRunner._stop_begin_teardown(self, ctx)
             self._launchd_stop_deadline = launchd_stop_deadline(self, ctx.started_at or time.monotonic())
