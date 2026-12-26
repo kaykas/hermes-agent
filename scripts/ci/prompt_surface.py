@@ -79,6 +79,11 @@ def _pin_environment() -> None:
     socket.socket.connect = refuse  # type: ignore[method-assign]
     socket.create_connection = refuse  # type: ignore[assignment]
     socket.getaddrinfo = refuse  # type: ignore[assignment]
+    # Third-party packages select native modules at import time. Initialize them and
+    # CPython's lazy sysconfig data for the real host before pinning the rendered OS.
+    import psutil
+    import sysconfig
+    sysconfig.get_config_vars()
     sys.platform = "linux"  # skills index ``platforms:`` gate
 
     import hermes_time
@@ -107,11 +112,18 @@ class _ImportFailures(logging.Handler):
 
 def _scrub(text: str, home: Path) -> str:
     import platform as _platform
-    for raw, token in sorted({
+    raw_home = os.environ.get("HOME", "")
+    raw_hermes_home = os.environ.get("HERMES_HOME", "")
+    tokens = {
         str(home / ".hermes"): "<HERMES_HOME>",
         str(home): "<HOME>",
         f"{_platform.system()} ({_platform.release()})": "<HOST_OS>",
-    }.items(), key=lambda kv: -len(kv[0])):
+    }
+    if raw_home:
+        tokens[raw_home] = "<HOME>"
+    if raw_hermes_home:
+        tokens[raw_hermes_home] = "<HERMES_HOME>"
+    for raw, token in sorted(tokens.items(), key=lambda kv: -len(kv[0])):
         text = text.replace(raw, token)
     return text
 
