@@ -69,15 +69,16 @@ class GatewaySessionEndMixin:
             messages.extend(session_end_messages(
                 finalize_session(session_id=session_id, platform=platform, reason=reason, **extra)))
 
+        timeout = stop_wait_budget(self, self._FINALIZE_TIMEOUT_S)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         try:
             await asyncio.wait_for(
                 self._run_housekeeping_in_executor(self._run_release_in_profile_scope, _call, (), session_key),
-                timeout=stop_wait_budget(self, self._FINALIZE_TIMEOUT_S),
+                timeout=timeout,
             )
         except TimeoutError:
             logger.warning(
                 "Session finalize hooks (%s, reason=%s) exceeded %ss; proceeding without blocking the event loop "
-                "(the worker thread is left to finish on its own).", session_id, reason, self._FINALIZE_TIMEOUT_S,
+                "(the worker thread is left to finish on its own).", session_id, reason, timeout,
             )
         except Exception:
             logger.debug("Session finalize hooks (%s, reason=%s) failed", session_id, reason, exc_info=True)

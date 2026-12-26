@@ -693,9 +693,10 @@ async def _start_gateway_shutdown_tail(
     def _left(timeout: float) -> float:
         return stop_wait_budget(runner, timeout, reserve=0.0)
 
-    if not await _await_thread_exit(getattr(runner, "_cron_thread", cron_thread), timeout=_left(_CRON_SHUTDOWN_DRAIN_TIMEOUT)):
+    cron_timeout = _left(_CRON_SHUTDOWN_DRAIN_TIMEOUT)
+    if not await _await_thread_exit(getattr(runner, "_cron_thread", cron_thread), timeout=cron_timeout):
         logger.warning("Cron ticker did not exit within %.0fs of shutdown — an in-flight "
-                       "delivery may have been dropped.", _CRON_SHUTDOWN_DRAIN_TIMEOUT)
+                       "delivery may have been dropped.", cron_timeout)
     await _await_thread_exit(housekeeping_thread, timeout=_left(_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT))
 
     # Stop the planned-stop watcher (daemon=True so this is belt-and-suspenders).

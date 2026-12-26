@@ -711,3 +711,127 @@ def test_non_launchd_executor_quiesce_timeout_is_never_negative(monkeypatch):
     GatewayRunner._stop_quiesce_and_close_session_dbs(runner, 0.01, _stop_ctx(120.0))
 
     assert seen["executor"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_outer_cancellation_cancels_and_detaches_budgeted_awaitable(monkeypatch):
+    """Cancelling the bounded outer wait must not leave its inner task running without a result observer."""
+    import time
+    from agent import async_utils
+    from gateway.stop_budget import await_within_stop_budget
+
+    runner = SimpleNamespace(_launchd_stop_deadline=time.monotonic() + 60.0)
+    started = asyncio.Event()
+    detached = []
+    inner_task = None
+
+    async def _inner():
+        nonlocal inner_task
+        inner_task = asyncio.current_task()
+        started.set()
+        await asyncio.sleep(60.0)
+
+    monkeypatch.setattr(async_utils, "consume_detached_task_result", detached.append)
+    outer = asyncio.create_task(await_within_stop_budget(runner, _inner(), "outer-cancellation"))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    outer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await outer
+
+    try:
+        for _ in range(3):
+            await asyncio.sleep(0)
+        assert inner_task is not None
+        assert inner_task.cancelled()
+        assert detached == [inner_task]
+    finally:
+        if inner_task is not None and not inner_task.done():
+            inner_task.cancel()
+            await asyncio.gather(inner_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cleanup_timeout_warning_uses_clamped_budget(caplog):
+    import logging
+    import time
+    from gateway.run import GatewayRunner
+
+    async def _wedged(*_args):
+        await asyncio.sleep(60.0)
+
+    runner = SimpleNamespace(
+        _CLEANUP_TIMEOUT_S=30.0,
+        _launchd_stop_deadline=time.monotonic() - 1.0,
+        _run_housekeeping_in_executor=_wedged,
+        _run_release_in_profile_scope=lambda *_args: None,
+        _cleanup_agent_resources=lambda _agent: None,
+    )
+    with caplog.at_level(logging.WARNING, logger="gateway.run"):
+        await GatewayRunner._cleanup_agent_resources_off_loop(runner, object(), context="shutdown")
+
+    assert any("Agent resource cleanup (shutdown) exceeded 0.0s" in record.getMessage()
+               for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_finalize_timeout_warning_uses_clamped_budget(caplog):
+    import logging
+    import time
+    from gateway.run import GatewayRunner
+
+    async def _wedged(*_args):
+        await asyncio.sleep(60.0)
+
+    runner = SimpleNamespace(
+        _FINALIZE_TIMEOUT_S=10.0,
+        _launchd_stop_deadline=time.monotonic() - 1.0,
+        _run_housekeeping_in_executor=_wedged,
+        _run_release_in_profile_scope=lambda *_args: None,
+    )
+    with caplog.at_level(logging.WARNING, logger="gateway.run"):
+        messages = await GatewayRunner._finalize_session_off_loop(
+            runner, session_id="s-clamped", platform="gateway", reason="shutdown",
+        )
+
+    assert messages == []
+    assert any("Session finalize hooks (s-clamped, reason=shutdown) exceeded 0.0s" in record.getMessage()
+               for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_cron_timeout_warning_uses_clamped_budget(monkeypatch, caplog):
+    import logging
+    import threading
+    import time
+    import gateway.run as run_mod
+    from gateway.run_bootstrap import _start_gateway_shutdown_tail
+
+    timeouts = []
+
+    async def _await_exit(_thread, timeout):
+        timeouts.append(timeout)
+        return len(timeouts) > 1
+
+    async def _noop_async(*_args, **_kwargs):
+        return False
+
+    monkeypatch.setattr(run_mod, "_await_thread_exit", _await_exit)
+    monkeypatch.setattr(run_mod, "_shutdown_mcp_servers_nonblocking", _noop_async)
+    monkeypatch.setattr(run_mod, "_best_effort", lambda _fn: None)
+    monkeypatch.setattr(run_mod, "_stop_cron_provider", lambda _provider: None)
+    monkeypatch.setattr(run_mod, "_resolve_gateway_exit_verdict", lambda _runner, _signalled: True)
+    runner = SimpleNamespace(_launchd_stop_deadline=time.monotonic() - 1.0)
+    finished = threading.Thread(target=lambda: None)
+    finished.start()
+    finished.join()
+
+    with caplog.at_level(logging.WARNING, logger="gateway.run"):
+        result = await _start_gateway_shutdown_tail(
+            runner, None, threading.Event(), None, None, None,
+            threading.Event(), finished, [True],
+        )
+
+    assert result is True
+    assert timeouts[0] == 0.0
+    assert any("Cron ticker did not exit within 0s of shutdown" in record.getMessage()
+               for record in caplog.records)

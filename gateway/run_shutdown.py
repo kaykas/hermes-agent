@@ -1175,17 +1175,18 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             with suppress(Exception):
                 agent._end_session_on_close = False
         ctx_label = f" ({context})" if context else ""
+        timeout = stop_wait_budget(self, self._CLEANUP_TIMEOUT_S)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         try:
             await asyncio.wait_for(
                 self._run_housekeeping_in_executor(
                     self._run_release_in_profile_scope, self._cleanup_agent_resources, (agent,), session_key,
                 ),
-                timeout=stop_wait_budget(self, self._CLEANUP_TIMEOUT_S),
+                timeout=timeout,
             )
         except TimeoutError:
             logger.warning(
                 "Agent resource cleanup%s exceeded %ss; proceeding without blocking the event loop (the worker "
-                "thread is left to finish on its own). (#53175)", ctx_label, self._CLEANUP_TIMEOUT_S,
+                "thread is left to finish on its own). (#53175)", ctx_label, timeout,
             )
         except Exception as cleanup_exc:
             logger.warning("Agent resource cleanup%s failed: %s (#53175)", ctx_label, cleanup_exc)

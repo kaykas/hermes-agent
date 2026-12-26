@@ -81,13 +81,17 @@ async def await_within_stop_budget(runner: object, awaitable: Awaitable[T], phas
         return await awaitable
     from agent.async_utils import consume_detached_task_result
     task = asyncio.ensure_future(awaitable)
-    done, _pending = await asyncio.wait({task}, timeout=budget)
-    if task in done:
-        return task.result()
-    task.cancel()
-    task.add_done_callback(consume_detached_task_result)
-    logger.warning("Shutdown phase: %s cut after %.1fs to end inside launchd's exit timeout", phase, budget)
-    return default
+    try:
+        done, _pending = await asyncio.wait({task}, timeout=budget)
+        if task in done:
+            return task.result()
+        task.cancel()
+        logger.warning("Shutdown phase: %s cut after %.1fs to end inside launchd's exit timeout", phase, budget)
+        return default
+    finally:
+        if not task.done():
+            task.cancel()
+        task.add_done_callback(consume_detached_task_result)
 
 
 async def run_in_daemon_thread(fn: Callable[..., T], *args: Any) -> T:
