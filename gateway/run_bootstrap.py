@@ -228,6 +228,8 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
     planned_stop_seen = [False]
 
     def shutdown_signal_handler(received_signal=None):
+        if getattr(runner, "_stop_signal_at", None) is None:
+            runner._stop_signal_at = time.monotonic()  # launchd's ExitTimeOut clock starts here
         # Planned --replace takeover (sibling marked this PID): exit 0 so systemd won't revive us.
         def _takeover() -> bool:
             from gateway.status import consume_takeover_marker_for_self
@@ -661,7 +663,8 @@ async def _start_gateway_shutdown_tail(
     _planned_stop_watcher_stop: threading.Event, _planned_stop_watcher_thread: threading.Thread,
     _signal_initiated_shutdown: list) -> bool:
     """Post-``wait_for_shutdown`` teardown; returns the process exit verdict (True = exit 0)."""
-    from gateway.run import (_CRON_SHUTDOWN_DRAIN_TIMEOUT, _HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT, _await_thread_exit, _best_effort, _resolve_gateway_exit_verdict, _shutdown_mcp_servers_nonblocking, _stop_cron_provider)
+    from gateway.restart import _resolve_gateway_exit_verdict
+    from gateway.run import (_CRON_SHUTDOWN_DRAIN_TIMEOUT, _HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT, _await_thread_exit, _best_effort, _shutdown_mcp_servers_nonblocking, _stop_cron_provider)
     # Control socket first: once shutdown begins we are no longer a truthful "serving here" answer and a
     # successor must be able to bind. Early-exit paths rely on the atexit cleanup_files hook instead.
     if _control_server is not None:
@@ -686,19 +689,25 @@ async def _start_gateway_shutdown_tail(
     cron_stop.set()
     getattr(runner, "_cron_ticker_stop", cron_stop).set()  # off the runner: a warm-pool claim swaps all three live
     _stop_cron_provider(getattr(runner, "_cron_provider", cron_provider))
-    if not await _await_thread_exit(getattr(runner, "_cron_thread", cron_thread), timeout=_CRON_SHUTDOWN_DRAIN_TIMEOUT):
+    from gateway.stop_budget import stop_wait_budget
+
+    def _left(timeout: float) -> float:
+        return stop_wait_budget(runner, timeout, reserve=0.0)
+
+    cron_timeout = _left(_CRON_SHUTDOWN_DRAIN_TIMEOUT)
+    if not await _await_thread_exit(getattr(runner, "_cron_thread", cron_thread), timeout=cron_timeout):
         logger.warning("Cron ticker did not exit within %.0fs of shutdown — an in-flight "
-                       "delivery may have been dropped.", _CRON_SHUTDOWN_DRAIN_TIMEOUT)
-    await _await_thread_exit(housekeeping_thread, timeout=_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT)
+                       "delivery may have been dropped.", cron_timeout)
+    await _await_thread_exit(housekeeping_thread, timeout=_left(_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT))
 
     # Stop the planned-stop watcher (daemon=True so this is belt-and-suspenders).
     _planned_stop_watcher_stop.set()
-    _planned_stop_watcher_thread.join(timeout=2)
+    _planned_stop_watcher_thread.join(timeout=_left(2.0))
 
     # Never suppressed: a raise here is a real teardown failure (it once hid a changed signature,
     # leaving every MCP connection and the shared loop up while the gateway reported a clean exit).
     try:
-        await _shutdown_mcp_servers_nonblocking(config=getattr(runner, "config", None))
+        await _shutdown_mcp_servers_nonblocking(timeout=_left(5.0), config=getattr(runner, "config", None))
     except Exception:
         logger.warning("MCP shutdown failed; connections may be left open", exc_info=True)
 
@@ -880,8 +889,9 @@ async def _start_gateway_listener_and_runner(
     """
     from gateway.run import (
         _best_effort, _ensure_windows_gateway_venv_imports,
-        _resolve_gateway_exit_verdict, _shutdown_gateway_health_export,
+        _shutdown_gateway_health_export,
     )
+    from gateway.restart import _resolve_gateway_exit_verdict
     from gateway.run_common import abort_startup_if_shutdown_requested, startup_should_abort
     from gateway.run_runtime_listener import WEBAPP_ADDRESS_WAIT_SECONDS, start_gateway_runtime_api
     from hermes_cli.web_server_boundary import DashboardAuthRefusal
@@ -932,8 +942,9 @@ async def _start_gateway_listener_and_runner(
 async def _start_gateway_run_runner(runner, _signal_initiated_shutdown: list) -> Optional[bool]:
     """MCP discovery, then ``runner.start()``. Returns the exit verdict when the process must end
     before running mode (start failed, clean exit, aborted startup); None to continue into cron."""
-    from gateway.run import (_discover_gateway_mcp_tools, _resolve_gateway_exit_verdict,
-                             _shutdown_gateway_health_export, _shutdown_mcp_servers_nonblocking)
+    from gateway.restart import _resolve_gateway_exit_verdict
+    from gateway.run import (_discover_gateway_mcp_tools, _shutdown_gateway_health_export,
+                             _shutdown_mcp_servers_nonblocking)
     # discover_mcp_tools() blocks up to 120s; on the loop thread it would freeze platform heartbeats.
     try:
         # MCP tool discovery — run in an executor so the asyncio event loop stays responsive even when a
