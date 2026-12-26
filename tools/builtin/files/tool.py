@@ -32,7 +32,6 @@ from tools.builtin.files.models import (
     normalize_read_pagination, normalize_search_pagination,
     tail_request, tail_start)
 from tools.builtin.files import state as file_state
-from hermes_constants import display_hermes_home
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from terminal_backends.backends import task_env_type
@@ -1526,15 +1525,6 @@ _MACOS_SEARCH_NOTE = (" On macOS, broad searches above the user home automatical
                       "Documents, Downloads, Library, Movies, Music, Pictures); target one directly when access is intentional."
                       if facts.os_family() == "darwin" else "")
 
-def _search_files_path_description() -> str:
-    return (
-        "Always set an explicit absolute path to a verified project directory or narrower subdirectory. "
-        "Never omit it. Filesystem-root, home-directory, and "
-        f"{display_hermes_home()} searches are rejected, except a content search directly at home "
-        "with file_glob. Narrow to the specific file or subdirectory that can contain the answer"
-    )
-
-
 SEARCH_FILES_SCHEMA = {
     "name": "search_files",
     "description": "Search file contents or find files by name. Use this instead of grep/rg/find/ls in terminal. Ripgrep-backed, faster than shell equivalents." + _MACOS_SEARCH_NOTE,
@@ -1543,7 +1533,16 @@ SEARCH_FILES_SCHEMA = {
         "properties": {
             "pattern": {"type": "string", "description": "Regex pattern for content search, or glob pattern (e.g., '*.py') for file search. File globs take no regex syntax (|, \\d, ^, $); use '*.{yml,yaml}' for alternatives"},
             "target": {"type": "string", "enum": ["content", "files"], "description": "'content' searches inside file contents, 'files' searches for files by name", "default": "content"},
-            "path": {"type": "string", "description": _search_files_path_description(), "default": "."},
+            "path": {
+                "type": "string",
+                "description": (
+                    "Always set an explicit absolute path to a verified project directory or narrower subdirectory. "
+                    "Never omit it. Filesystem-root, home-directory, and shared agent state-store searches are "
+                    "rejected, except a content search directly at home with file_glob. Narrow to the specific "
+                    "file or subdirectory that can contain the answer"
+                ),
+                "default": ".",
+            },
             "file_glob": {"type": "string", "description": "Filter files by pattern in grep mode (e.g., '*.py' to only search Python files)"},
             "limit": {"type": "integer", "description": "Maximum number of results to return (default: 50)", "default": 50},
             "offset": {"type": "integer", "description": "Skip first N results for pagination (default: 0)", "default": 0},

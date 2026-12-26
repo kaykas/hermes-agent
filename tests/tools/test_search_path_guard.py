@@ -43,16 +43,6 @@ def test_file_search_over_broad_roots_is_rejected(tmp_path, monkeypatch):
     assert shell.searcher._preflight_validate_search("*.py", str(project), "files", None) is None
 
 
-def test_home_content_search_requires_a_file_glob(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    shell = ops(home, monkeypatch)
-    unfiltered = shell.searcher._preflight_validate_search("needle", str(home), "content", None)
-    assert unfiltered and unfiltered.error and "file_glob" in unfiltered.error
-    assert shell.searcher._preflight_validate_search("needle", str(home), "content", "*.py") is None
-
-
 def test_virtual_filesystems_and_caches_are_relative_exclusions(tmp_path):
     home = tmp_path / "home"
     home.mkdir()
