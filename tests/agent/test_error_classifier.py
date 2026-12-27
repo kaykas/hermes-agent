@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from agent.error_classifier import (
@@ -1899,3 +1900,35 @@ class TestStreamingRenderFormatError:
         e = MockAPIError("Error rendering prompt with jinja template: ...", status_code=500)
         result = classify_api_error(e, provider="lm-studio", model="x")
         assert result.reason != FailoverReason.format_error
+
+
+class _GeminiStreamError(Exception):
+    def __init__(self, message, *, cause=None):
+        super().__init__(message)
+        self.code = "gemini_stream_error"
+        self.status_code = None
+        if cause is not None:
+            self.__cause__ = cause
+
+
+class TestGeminiStreamTransportClassification:
+    @pytest.mark.parametrize("message", [
+        "Gemini stream ended before a terminal finishReason",
+        "Gemini stream ended before interaction.completed (status unknown)",
+    ])
+    def test_premature_eof_is_timeout_with_transport_fallback(self, message):
+        result = classify_api_error(_GeminiStreamError(message), provider="gemini")
+        assert result.reason == FailoverReason.timeout
+        assert result.retryable is True
+        assert result.error_context["transport"] == "connection"
+
+    def test_wrapped_empty_read_error_is_timeout_with_transport_fallback(self):
+        error = _GeminiStreamError("Gemini streaming request failed: ", cause=httpx.ReadError(""))
+        result = classify_api_error(error, provider="gemini")
+        assert result.reason == FailoverReason.timeout
+        assert result.error_context["transport"] == "connection"
+
+    def test_wrapped_local_protocol_error_keeps_original_classification(self):
+        error = _GeminiStreamError("bad local request", cause=httpx.LocalProtocolError("bad local request"))
+        result = classify_api_error(error, provider="gemini")
+        assert result.reason != FailoverReason.timeout

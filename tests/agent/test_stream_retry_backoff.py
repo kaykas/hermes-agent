@@ -85,12 +85,31 @@ def test_wrapped_gemini_transport_drop_retries_before_delivery():
     assert "error" not in call.result
 
 
-def test_gemini_premature_eof_retries_before_delivery():
+@pytest.mark.parametrize("message", [
+    "Gemini stream ended before a terminal finishReason",
+    "Gemini stream ended before interaction.completed (status unknown)",
+])
+def test_gemini_premature_eof_retries_before_delivery(message):
     call = _bare_call(_agent())
-    error = _GeminiStreamError("Gemini stream ended before a terminal finishReason")
+    error = _GeminiStreamError(message)
     with patch.object(cch, "_wait_stream_retry_backoff", lambda *a, **kw: True):
         assert call._handle_stream_error(error, 0, max_retries=1) is True
     assert "error" not in call.result
+
+
+@pytest.mark.parametrize("message", [
+    "Gemini stream ended before a terminal finishReason",
+    "Gemini stream ended before interaction.completed (status unknown)",
+])
+def test_gemini_premature_eof_does_not_replay_after_delivery(message):
+    call = _bare_call(_agent())
+    call.deltas_were_sent["yes"] = True
+    call._visible_text_delivered = lambda: True
+    call._maybe_disable_streaming = MagicMock()
+    call._unmask_server_error_with_nonstreaming = MagicMock(return_value=False)
+    error = _GeminiStreamError(message)
+    assert call._handle_stream_error(error, 0, max_retries=1) is False
+    assert call.result["error"] is error
 
 
 @pytest.mark.parametrize("error", [

@@ -50,17 +50,13 @@ def _stream_transport_cause(error: BaseException, httpx: Any):
 
 
 def _is_gemini_stream_truncation(error: BaseException) -> bool:
-    """A native Gemini stream ended before its terminal finish event.
-
-    Forced socket shutdown can surface as a clean EOF, so this protocol truncation
-    has no httpx ``__cause__``. It is transient only before content is delivered;
-    the streaming retry loop retains its post-delivery duplication guard.
-    """
+    """Gemini generateContent or Interactions ended before its terminal event."""
+    message = str(error).strip().lower()
     return (
-        getattr(error, "code", None) == "gemini_stream_error"
-        and getattr(error, "status_code", None) is None
-        and str(error).strip().lower()
-        == "gemini stream ended before a terminal finishreason"
+        getattr(error, "code", None) == "gemini_stream_error" and getattr(error, "status_code", None) is None
+        and (message == "gemini stream ended before a terminal finishreason"
+             or (message.startswith("gemini stream ended before interaction.completed (status ")
+                 and message.endswith(")")))
     )
 
 
@@ -1182,6 +1178,12 @@ def _by_message(c: _Ctx) -> Optional[Verdict]:
 def _by_transport(c: _Ctx) -> Optional[Verdict]:
     """SSL, disconnect, circuit-breaker and transport-type heuristics, in that order."""
     msg = c.msg
+    if _is_gemini_stream_truncation(c.error):
+        return _V_TIMEOUT
+    if getattr(c.error, "code", None) == "gemini_stream_error":
+        import httpx
+        if isinstance(_stream_transport_cause(c.error, httpx), (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError, httpx.TimeoutException)):
+            return _V_TIMEOUT
     # Cert failure → fail fast (checked first: also contains "[ssl:"); transient
     # alert → retry, before disconnects so a flaky handshake never compresses.
     ssl = _first_match(msg, ((_SSL_CERT_VERIFY_PATTERNS, _V_SSL_CERT), (_SSL_TRANSIENT_PATTERNS, _V_TIMEOUT)))
