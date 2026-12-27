@@ -1,7 +1,8 @@
 """Tests for agent.error_classifier — structured API error classification."""
-
+import ssl
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from agent.error_classifier import (
@@ -1899,3 +1900,101 @@ class TestStreamingRenderFormatError:
         e = MockAPIError("Error rendering prompt with jinja template: ...", status_code=500)
         result = classify_api_error(e, provider="lm-studio", model="x")
         assert result.reason != FailoverReason.format_error
+
+
+class _GeminiStreamError(Exception):
+    def __init__(self, message, *, cause=None):
+        super().__init__(message)
+        self.code = "gemini_stream_error"
+        self.status_code = None
+        if cause is not None:
+            self.__cause__ = cause
+
+
+class TestGeminiStreamTransportClassification:
+    @pytest.mark.parametrize("message", [
+        "Gemini stream ended before a terminal finishReason",
+        "Gemini stream ended before interaction.completed (status unknown)",
+    ])
+    def test_premature_eof_is_timeout_with_transport_fallback(self, message):
+        result = classify_api_error(_GeminiStreamError(message), provider="gemini")
+        assert result.reason == FailoverReason.timeout
+        assert result.retryable is True
+        assert result.error_context["transport"] == "connection"
+
+    def test_wrapped_empty_read_error_is_timeout_with_transport_fallback(self):
+        error = _GeminiStreamError("Gemini streaming request failed: ", cause=httpx.ReadError(""))
+        result = classify_api_error(error, provider="gemini")
+        assert result.reason == FailoverReason.timeout
+        assert result.error_context["transport"] == "connection"
+
+    def test_wrapped_local_protocol_error_keeps_original_classification(self):
+        error = _GeminiStreamError("bad local request", cause=httpx.LocalProtocolError("bad local request"))
+        result = classify_api_error(error, provider="gemini")
+        assert result.reason != FailoverReason.timeout
+
+    def test_wrapped_certificate_failure_remains_nonretryable(self):
+        message = "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed"
+        error = _GeminiStreamError(message, cause=httpx.ConnectError(message))
+        result = classify_api_error(error, provider="gemini")
+        assert result.reason == FailoverReason.ssl_cert_verification
+        assert result.retryable is False
+
+    def test_nested_certificate_failure_remains_nonretryable(self):
+        cert = ssl.SSLCertVerificationError(1, "certificate verify failed")
+        connect = httpx.ConnectError("connection failed")
+        connect.__cause__ = cert
+        error = _GeminiStreamError("Gemini streaming request failed", cause=connect)
+        result = classify_api_error(error, provider="gemini")
+        assert result.reason == FailoverReason.ssl_cert_verification
+        assert result.retryable is False
+
+    def test_http_400_failed_precondition_region_block_is_not_format_error(self):
+        body = {"error": {"code": 400, "status": "FAILED_PRECONDITION",
+                          "message": "User location is not supported for the API use."}}
+        error = MockAPIError("Error code: 400", status_code=400, body=body)
+        result = classify_api_error(error, provider="gemini")
+        assert result.reason == FailoverReason.region_blocked
+        assert result.retryable is False
+        assert result.should_fallback is True
+
+    def test_http_400_native_details_region_block_without_body_is_not_format_error(self):
+        error = MockAPIError("User location is not supported for the API use.", status_code=400)
+        del error.body
+        error.details = {"status": "FAILED_PRECONDITION",
+                         "message": "User location is not supported for the API use."}
+        error.response = None
+        result = classify_api_error(error, provider="gemini")
+        assert result.reason == FailoverReason.region_blocked
+        assert result.retryable is False
+        assert result.should_fallback is True
+
+    def test_wrapped_incomplete_chunk_keeps_large_session_overflow_classification(self):
+        error = _GeminiStreamError(
+            "peer closed connection without sending complete message body (incomplete chunked read)",
+            cause=httpx.RemoteProtocolError(
+                "peer closed connection without sending complete message body (incomplete chunked read)"),
+        )
+        result = classify_api_error(
+            error, provider="gemini", approx_tokens=150000, context_length=200000, num_messages=20)
+        assert result.reason == FailoverReason.context_overflow
+        assert result.should_compress is True
+
+    @pytest.mark.parametrize("status", ["failed", "cancelled"])
+    def test_terminal_interaction_eof_is_nonretryable_without_fallback(self, status):
+        error = _GeminiStreamError(f"Gemini stream ended before interaction.completed (status {status})")
+        result = classify_api_error(error, provider="gemini")
+        assert result.reason == FailoverReason.format_error
+        assert result.retryable is False
+        assert result.should_fallback is False
+
+    @pytest.mark.parametrize("status", ["", "failed: region blocked"])
+    def test_empty_and_multiclause_interaction_status_is_not_premature_eof(self, status):
+        error = _GeminiStreamError(f"Gemini stream ended before interaction.completed (status {status})")
+        assert classify_api_error(error, provider="gemini").reason != FailoverReason.timeout
+
+    def test_in_progress_interaction_eof_remains_a_transport_retry(self):
+        error = _GeminiStreamError("Gemini stream ended before interaction.completed (status in_progress)")
+        result = classify_api_error(error, provider="gemini")
+        assert result.reason == FailoverReason.timeout
+        assert result.retryable is True

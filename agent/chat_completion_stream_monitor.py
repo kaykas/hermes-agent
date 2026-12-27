@@ -278,7 +278,7 @@ class StreamingWaitMonitor:
             raise  # the outer handler routes user interrupts; never swallow them
         except Exception as probe_err:
             h.logger.debug("Non-streaming probe failed while diagnosing a streaming 5xx", exc_info=True)
-            probe_status = h._extract_status_code(probe_err)
+            probe_status = h._error_classifier._extract_status_code(probe_err)
             if probe_status is not None and probe_status < 500:
                 # The provider's REAL validation error beats the opaque 5xx.
                 h.logger.info("Non-streaming unmask probe surfaced the underlying error: %s", probe_err)

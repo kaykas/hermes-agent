@@ -3004,8 +3004,8 @@ def _iter_pool_sockets(client: Any):
     walks mount transports and in-flight ``PoolRequest.connection`` objects (``_connections``
     is empty during checkout)."""
     try:
-        # Some SDK wrappers *are* the httpx client; fall through so mount-aware discovery runs.
-        http_client = getattr(client, "_client", None)
+        # SDK wrappers keep httpx on _client or _http; otherwise the client itself may be httpx.
+        http_client = next((c for c in (getattr(client, "_client", None), getattr(client, "_http", None)) if c is not None), None)
         pools = list(_iter_httpx_pools_with_owner(client if http_client is None else http_client))
     except Exception:
         return

@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 import httpx
 import pytest
 
+import run_agent
 from agent import chat_completion_helpers as helpers
 from agent import chat_completion_stream_monitor as monitor
 
@@ -24,9 +25,7 @@ _ABANDONED = "request abandoned"
 
 
 def _anthropic_agent():
-    from run_agent import AIAgent
-
-    agent = AIAgent(api_key="test-key", base_url="https://example.com/v1", model="claude-opus-4-7",
+    agent = run_agent.AIAgent(api_key="test-key", base_url="https://example.com/v1", model="claude-opus-4-7",
                     quiet_mode=True, skip_context_files=True, skip_memory=True)
     agent.api_mode = "anthropic_messages"
     agent._anthropic_client = MagicMock()
