@@ -1565,7 +1565,9 @@ def _oversized_message_content_rejection(body: Any) -> bool:
 def _classify_400(c: _Ctx) -> Verdict:
     """400 Bad Request — image/tool shapes, request-shape rejections, overflow, or generic."""
     msg, code = c.msg, c.code
-    region = _region_blocked(c) if code == "failed_precondition" else None
+    details = getattr(c.error, "details", None)
+    native_precondition = isinstance(details, dict) and str(details.get("status") or "").lower() == "failed_precondition"
+    region = _region_blocked(c) if code == "failed_precondition" or native_precondition else None
     # A size cap reported *through* a message content field must beat the keyword
     # multimodal rule, which would otherwise claim "input should be a valid string".
     if region is not None or _oversized_message_content_rejection(c.body):

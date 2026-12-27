@@ -206,6 +206,17 @@ def test_delivered_http_400_region_block_reraises_instead_of_creating_continuati
     build.assert_not_called()
 
 
+def test_delivered_http_400_native_details_region_block_reraises_without_body():
+    call = _delivered_partial_call()
+    error = _RegionBlockedError("User location is not supported for the API use.")
+    error.status_code = 400
+    error.details = {"status": "FAILED_PRECONDITION", "message": str(error)}
+    with patch.object(cch, "_build_partial_stream_stub") as build:
+        with pytest.raises(_RegionBlockedError):
+            call._partial_stream_stub(error)
+    build.assert_not_called()
+
+
 def test_delivered_nested_certificate_failure_reraises_instead_of_continuation():
     call = _delivered_partial_call()
     connect = httpx.ConnectError("connection failed")

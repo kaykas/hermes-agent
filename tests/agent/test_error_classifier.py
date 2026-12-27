@@ -1958,6 +1958,17 @@ class TestGeminiStreamTransportClassification:
         assert result.retryable is False
         assert result.should_fallback is True
 
+    def test_http_400_native_details_region_block_without_body_is_not_format_error(self):
+        error = MockAPIError("User location is not supported for the API use.", status_code=400)
+        del error.body
+        error.details = {"status": "FAILED_PRECONDITION",
+                         "message": "User location is not supported for the API use."}
+        error.response = None
+        result = classify_api_error(error, provider="gemini")
+        assert result.reason == FailoverReason.region_blocked
+        assert result.retryable is False
+        assert result.should_fallback is True
+
     def test_wrapped_incomplete_chunk_keeps_large_session_overflow_classification(self):
         error = _GeminiStreamError(
             "peer closed connection without sending complete message body (incomplete chunked read)",
