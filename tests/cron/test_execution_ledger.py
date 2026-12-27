@@ -155,6 +155,14 @@ def test_terminal_execution_cannot_be_rewritten(monkeypatch, tmp_path):
     assert executions.latest_execution("immutable")["status"] == "completed"
 
 
+def test_default_retention_preserves_daily_runs_at_fleet_volume():
+    from cron import executions
+
+    # A busy fleet can produce roughly 4,000 terminal rows in 24 hours.
+    # Keep enough history for two consecutive daily native executions.
+    assert executions.MAX_TERMINAL_EXECUTIONS >= 10_000
+
+
 def test_retention_bounds_terminal_history_but_preserves_inflight(monkeypatch, tmp_path):
     executions = _point_ledger(monkeypatch, tmp_path)
     monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 3)
