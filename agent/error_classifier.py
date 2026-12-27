@@ -50,6 +50,16 @@ def _stream_transport_cause(error: BaseException, httpx: Any):
     return cause if isinstance(cause, httpx.HTTPError) else None
 
 
+def _has_ssl_cert_verification_cause(error: BaseException) -> bool:
+    """Whether any wrapped transport cause is a deterministic certificate failure."""
+    import ssl
+    return _from_cause_chain(
+        error,
+        lambda exc: True if isinstance(exc, ssl.SSLCertVerificationError) else None,
+        False,
+    )
+
+
 # ── Error taxonomy ──────────────────────────────────────────────────────
 class FailoverReason(enum.Enum):
     """Why an API call failed — determines recovery strategy."""
@@ -1168,6 +1178,8 @@ def _by_message(c: _Ctx) -> Optional[Verdict]:
 def _by_transport(c: _Ctx) -> Optional[Verdict]:
     """SSL, disconnect, circuit-breaker and transport-type heuristics, in that order."""
     msg = c.msg
+    if _has_ssl_cert_verification_cause(c.error):
+        return _V_SSL_CERT
     if _is_gemini_stream_truncation(c.error):
         return _V_TIMEOUT
     if _is_gemini_terminal_interaction_eof(c.error):
@@ -1563,6 +1575,8 @@ def _oversized_message_content_rejection(body: Any) -> bool:
 def _classify_400(c: _Ctx) -> Verdict:
     """400 Bad Request — image/tool shapes, request-shape rejections, overflow, or generic."""
     msg, code = c.msg, c.code
+    if code == "failed_precondition" and any(p in msg for p in _REGION_BLOCKED_PATTERNS):
+        return _V_REGION_BLOCKED
     # A size cap reported *through* a message content field must beat the keyword
     # multimodal rule, which would otherwise claim "input should be a valid string".
     if _oversized_message_content_rejection(c.body):

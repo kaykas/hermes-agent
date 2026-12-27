@@ -1,4 +1,5 @@
 """Stream-level reconnects back off exponentially and stay interruptible (#60029)."""
+import ssl
 import threading
 import time
 from types import SimpleNamespace
@@ -146,6 +147,18 @@ def test_wrapped_gemini_certificate_failure_does_not_retry():
     assert call.result["error"] is error
 
 
+def test_nested_gemini_certificate_failure_does_not_retry():
+    call = _bare_call(_agent())
+    call._maybe_disable_streaming = MagicMock()
+    call._unmask_server_error_with_nonstreaming = MagicMock(return_value=False)
+    connect = httpx.ConnectError("connection failed")
+    connect.__cause__ = ssl.SSLCertVerificationError(1, "certificate verify failed")
+    error = _GeminiStreamError("Gemini streaming request failed")
+    error.__cause__ = connect
+    assert call._handle_stream_error(error, 0, max_retries=1) is False
+    assert call.result["error"] is error
+
+
 @pytest.mark.parametrize("status", ["failed", "cancelled", "", "failed: region blocked"])
 def test_terminal_or_ambiguous_interaction_eof_does_not_stream_retry(status):
     call = _bare_call(_agent())
@@ -177,6 +190,30 @@ def test_delivered_region_block_reraises_instead_of_creating_continuation():
     error = _RegionBlockedError("User location is not supported for the API use.")
     with patch.object(cch, "_build_partial_stream_stub") as build:
         with pytest.raises(_RegionBlockedError):
+            call._partial_stream_stub(error)
+    build.assert_not_called()
+
+
+def test_delivered_http_400_region_block_reraises_instead_of_creating_continuation():
+    call = _delivered_partial_call()
+    error = _RegionBlockedError("User location is not supported for the API use.")
+    error.status_code = 400
+    error.body = {"error": {"code": 400, "status": "FAILED_PRECONDITION",
+                            "message": str(error)}}
+    with patch.object(cch, "_build_partial_stream_stub") as build:
+        with pytest.raises(_RegionBlockedError):
+            call._partial_stream_stub(error)
+    build.assert_not_called()
+
+
+def test_delivered_nested_certificate_failure_reraises_instead_of_continuation():
+    call = _delivered_partial_call()
+    connect = httpx.ConnectError("connection failed")
+    connect.__cause__ = ssl.SSLCertVerificationError(1, "certificate verify failed")
+    error = _GeminiStreamError("Gemini streaming request failed")
+    error.__cause__ = connect
+    with patch.object(cch, "_build_partial_stream_stub") as build:
+        with pytest.raises(_GeminiStreamError):
             call._partial_stream_stub(error)
     build.assert_not_called()
 

@@ -29,7 +29,7 @@ from typing import Any, Callable, Dict, Optional
 from hermes_cli.timeouts import get_provider_default_stale_timeout, get_provider_request_timeout, get_provider_stale_timeout, get_stream_read_timeout
 from hermes_constants import PARTIAL_STREAM_STUB_ID, FINISH_REASON_LENGTH
 from agent.error_classifier import (FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
-    _extract_status_code, _is_gemini_stream_truncation, _is_gemini_terminal_interaction_eof, _stream_transport_cause, classify_api_error)
+    _extract_status_code, _is_gemini_stream_truncation, _is_gemini_terminal_interaction_eof, _stream_transport_cause)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
 from agent.errors import EmptyStreamError
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
@@ -3520,6 +3520,7 @@ class _StreamingCall(StreamingWaitMonitor):
         ``result["error"]`` set (unless our own interrupt force-closed the
         socket). Runs inside the ``except`` so ``logger.exception`` works."""
         import httpx as _httpx
+        from agent.error_classifier import classify_api_error
         # Our own interrupt force-close: no retry/fallback/"reconnecting" (the
         # poll loop raises InterruptedError).
         if self._request_cancelled["value"]:
@@ -3728,11 +3729,12 @@ class _StreamingCall(StreamingWaitMonitor):
         empty stub and only sends the nudge (placeholder text leaked into the stitched
         response). A text-only death with 0 visible chars never gets here: the error
         handler reclassifies it as undelivered (#112419)."""
+        from agent.error_classifier import classify_api_error
         _cls = None
         with contextlib.suppress(Exception):
             _cls = classify_api_error(
                 error, provider=str(getattr(self.agent, "provider", "") or ""), model=str(getattr(self.agent, "model", "") or ""))
-        if (_cls is not None and _cls.reason == FailoverReason.region_blocked) or _is_gemini_terminal_interaction_eof(error):
+        if (_cls is not None and _cls.reason in (FailoverReason.region_blocked, FailoverReason.ssl_cert_verification)) or _is_gemini_terminal_interaction_eof(error):
             raise error
         _partial_text = (getattr(self.agent, "_current_streamed_assistant_text", "") or "").strip() or None
         _partial_names = list(self.result.get("partial_tool_names") or [])

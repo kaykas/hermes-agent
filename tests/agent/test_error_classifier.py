@@ -1,5 +1,5 @@
 """Tests for agent.error_classifier — structured API error classification."""
-
+import ssl
 from types import SimpleNamespace
 
 import httpx
@@ -1939,6 +1939,24 @@ class TestGeminiStreamTransportClassification:
         result = classify_api_error(error, provider="gemini")
         assert result.reason == FailoverReason.ssl_cert_verification
         assert result.retryable is False
+
+    def test_nested_certificate_failure_remains_nonretryable(self):
+        cert = ssl.SSLCertVerificationError(1, "certificate verify failed")
+        connect = httpx.ConnectError("connection failed")
+        connect.__cause__ = cert
+        error = _GeminiStreamError("Gemini streaming request failed", cause=connect)
+        result = classify_api_error(error, provider="gemini")
+        assert result.reason == FailoverReason.ssl_cert_verification
+        assert result.retryable is False
+
+    def test_http_400_failed_precondition_region_block_is_not_format_error(self):
+        body = {"error": {"code": 400, "status": "FAILED_PRECONDITION",
+                          "message": "User location is not supported for the API use."}}
+        error = MockAPIError("Error code: 400", status_code=400, body=body)
+        result = classify_api_error(error, provider="gemini")
+        assert result.reason == FailoverReason.region_blocked
+        assert result.retryable is False
+        assert result.should_fallback is True
 
     def test_wrapped_incomplete_chunk_keeps_large_session_overflow_classification(self):
         error = _GeminiStreamError(
