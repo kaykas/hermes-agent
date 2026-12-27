@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, Optional, Sequence
 
 from agent.error_classifier_missing_model import _MODEL_NOT_FOUND_MATCHERS
-from agent.gemini_stream_errors import _is_gemini_stream_truncation, _is_gemini_terminal_interaction_eof
+from agent.gemini_stream_errors import _has_ssl_cert_verification_cause, _is_gemini_stream_truncation, _is_gemini_terminal_interaction_eof
 from agent.provider_error_resets import body_reset
 from agent.retry_utils import (
     _from_cause_chain, _status_of, parse_retry_after_seconds, provider_error_source, reset_delay_from_message, reset_envelope,
@@ -48,16 +48,6 @@ def _stream_transport_cause(error: BaseException, httpx: Any):
         return None
     cause = error.__cause__
     return cause if isinstance(cause, httpx.HTTPError) else None
-
-
-def _has_ssl_cert_verification_cause(error: BaseException) -> bool:
-    """Whether any wrapped transport cause is a deterministic certificate failure."""
-    import ssl
-    return _from_cause_chain(
-        error,
-        lambda exc: True if isinstance(exc, ssl.SSLCertVerificationError) else None,
-        False,
-    )
 
 
 # ── Error taxonomy ──────────────────────────────────────────────────────
@@ -1382,7 +1372,7 @@ def _permission_refusal_403(c: _Ctx) -> bool:
     return not any(p in str(err.get("message") or "").lower() for p in _403_404_WALL_PATTERNS)
 
 
-def _region_403(c: _Ctx) -> Optional[Verdict]:
+def _region_blocked(c: _Ctx) -> Optional[Verdict]:
     return _V_REGION_BLOCKED if c.code in _REGION_BLOCKED_CODES or any(p in c.msg for p in _REGION_BLOCKED_PATTERNS) else None
 
 
@@ -1403,14 +1393,14 @@ def _status_403(c: _Ctx) -> Verdict:
     # A permission type is generic: a region or workspace-reasoning code on the same body names the
     # specific cause, and a reasoning refusal must stop rather than fall back.
     if not xai_spend and _permission_refusal_403(c):
-        return _region_403(c) or _reasoning_403(c) or _V_POLICY_BLOCKED
+        return _region_blocked(c) or _reasoning_403(c) or _V_POLICY_BLOCKED
     billing = xai_spend or any(p in c.msg for p in _403_404_WALL_PATTERNS)
     if billing:
         return _V_BILLING
     # The provider itself refuses the request by region/territory (#148727): the key reached it and
     # was accepted, so this is not auth and rotation is wrong. Checked before the WAF markers so a
     # provider body that mentions both still reads as a region refusal.
-    if region := _region_403(c):
+    if region := _region_blocked(c):
         return region
     # A WAF/CDN in front of the provider answered, not the provider: the credential never
     # reached it, so key guidance and credential rotation are wrong (#53099, #70566). Gated on
@@ -1575,12 +1565,11 @@ def _oversized_message_content_rejection(body: Any) -> bool:
 def _classify_400(c: _Ctx) -> Verdict:
     """400 Bad Request — image/tool shapes, request-shape rejections, overflow, or generic."""
     msg, code = c.msg, c.code
-    if code == "failed_precondition" and any(p in msg for p in _REGION_BLOCKED_PATTERNS):
-        return _V_REGION_BLOCKED
+    region = _region_blocked(c) if code == "failed_precondition" else None
     # A size cap reported *through* a message content field must beat the keyword
     # multimodal rule, which would otherwise claim "input should be a valid string".
-    if _oversized_message_content_rejection(c.body):
-        return _V_IMAGE_TOO_LARGE
+    if region is not None or _oversized_message_content_rejection(c.body):
+        return region or _V_IMAGE_TOO_LARGE
     verdict = _first_match(msg, _IMAGE_TOOL_RULES)
     if verdict is not None:
         return verdict

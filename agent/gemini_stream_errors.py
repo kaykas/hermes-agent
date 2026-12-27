@@ -1,5 +1,18 @@
 """Gemini terminal-stream error shapes shared by classification and recovery."""
 
+import ssl
+
+from agent.retry_utils import _from_cause_chain
+
+
+def _has_ssl_cert_verification_cause(error: Exception) -> bool:
+    """Whether any wrapped transport cause is a deterministic certificate failure."""
+    return bool(_from_cause_chain(
+        error,
+        lambda exc: True if isinstance(exc, ssl.SSLCertVerificationError) else None,
+        False,
+    ))
+
 
 def _interaction_eof_status(error: BaseException) -> str | None:
     """Return the exact status in a Gemini Interactions premature-EOF message."""
