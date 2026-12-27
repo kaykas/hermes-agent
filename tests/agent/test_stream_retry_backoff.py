@@ -133,3 +133,59 @@ def test_wrapped_gemini_local_protocol_error_does_not_retry():
     error.__cause__ = httpx.LocalProtocolError("bad local request")
     assert call._handle_stream_error(error, 0, max_retries=1) is False
     assert call.result["error"] is error
+
+
+def test_wrapped_gemini_certificate_failure_does_not_retry():
+    call = _bare_call(_agent())
+    call._maybe_disable_streaming = MagicMock()
+    call._unmask_server_error_with_nonstreaming = MagicMock(return_value=False)
+    message = "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed"
+    error = _GeminiStreamError(message)
+    error.__cause__ = httpx.ConnectError(message)
+    assert call._handle_stream_error(error, 0, max_retries=1) is False
+    assert call.result["error"] is error
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled", "", "failed: region blocked"])
+def test_terminal_or_ambiguous_interaction_eof_does_not_stream_retry(status):
+    call = _bare_call(_agent())
+    call._maybe_disable_streaming = MagicMock()
+    call._unmask_server_error_with_nonstreaming = MagicMock(return_value=False)
+    error = _GeminiStreamError(f"Gemini stream ended before interaction.completed (status {status})")
+    assert call._handle_stream_error(error, 0, max_retries=1) is False
+    assert call.result["error"] is error
+
+
+class _RegionBlockedError(Exception):
+    status_code = 403
+
+
+def _delivered_partial_call():
+    agent = _agent(
+        provider="gemini", model="gemini-test", api_mode="chat_completions",
+        _current_streamed_assistant_text="Already delivered",
+        _warning_presentation_enabled=lambda: False,
+    )
+    call = _bare_call(agent)
+    call.result = {"partial_tool_names": []}
+    call.deltas_were_sent["yes"] = True
+    return call
+
+
+def test_delivered_region_block_reraises_instead_of_creating_continuation():
+    call = _delivered_partial_call()
+    error = _RegionBlockedError("User location is not supported for the API use.")
+    with patch.object(cch, "_build_partial_stream_stub") as build:
+        with pytest.raises(_RegionBlockedError):
+            call._partial_stream_stub(error)
+    build.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+def test_delivered_terminal_interaction_eof_reraises_instead_of_continuation(status):
+    call = _delivered_partial_call()
+    error = _GeminiStreamError(f"Gemini stream ended before interaction.completed (status {status})")
+    with patch.object(cch, "_build_partial_stream_stub") as build:
+        with pytest.raises(_GeminiStreamError):
+            call._partial_stream_stub(error)
+    build.assert_not_called()

@@ -1932,3 +1932,40 @@ class TestGeminiStreamTransportClassification:
         error = _GeminiStreamError("bad local request", cause=httpx.LocalProtocolError("bad local request"))
         result = classify_api_error(error, provider="gemini")
         assert result.reason != FailoverReason.timeout
+
+    def test_wrapped_certificate_failure_remains_nonretryable(self):
+        message = "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed"
+        error = _GeminiStreamError(message, cause=httpx.ConnectError(message))
+        result = classify_api_error(error, provider="gemini")
+        assert result.reason == FailoverReason.ssl_cert_verification
+        assert result.retryable is False
+
+    def test_wrapped_incomplete_chunk_keeps_large_session_overflow_classification(self):
+        error = _GeminiStreamError(
+            "peer closed connection without sending complete message body (incomplete chunked read)",
+            cause=httpx.RemoteProtocolError(
+                "peer closed connection without sending complete message body (incomplete chunked read)"),
+        )
+        result = classify_api_error(
+            error, provider="gemini", approx_tokens=150000, context_length=200000, num_messages=20)
+        assert result.reason == FailoverReason.context_overflow
+        assert result.should_compress is True
+
+    @pytest.mark.parametrize("status", ["failed", "cancelled"])
+    def test_terminal_interaction_eof_is_nonretryable_without_fallback(self, status):
+        error = _GeminiStreamError(f"Gemini stream ended before interaction.completed (status {status})")
+        result = classify_api_error(error, provider="gemini")
+        assert result.reason == FailoverReason.format_error
+        assert result.retryable is False
+        assert result.should_fallback is False
+
+    @pytest.mark.parametrize("status", ["", "failed: region blocked"])
+    def test_empty_and_multiclause_interaction_status_is_not_premature_eof(self, status):
+        error = _GeminiStreamError(f"Gemini stream ended before interaction.completed (status {status})")
+        assert classify_api_error(error, provider="gemini").reason != FailoverReason.timeout
+
+    def test_in_progress_interaction_eof_remains_a_transport_retry(self):
+        error = _GeminiStreamError("Gemini stream ended before interaction.completed (status in_progress)")
+        result = classify_api_error(error, provider="gemini")
+        assert result.reason == FailoverReason.timeout
+        assert result.retryable is True

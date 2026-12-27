@@ -29,7 +29,7 @@ from typing import Any, Callable, Dict, Optional
 from hermes_cli.timeouts import get_provider_default_stale_timeout, get_provider_request_timeout, get_provider_stale_timeout, get_stream_read_timeout
 from hermes_constants import PARTIAL_STREAM_STUB_ID, FINISH_REASON_LENGTH
 from agent.error_classifier import (FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
-    _extract_status_code, _is_gemini_stream_truncation, _stream_transport_cause)
+    _extract_status_code, _is_gemini_stream_truncation, _is_gemini_terminal_interaction_eof, _stream_transport_cause, classify_api_error)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
 from agent.errors import EmptyStreamError
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
@@ -3527,12 +3527,12 @@ class _StreamingCall(StreamingWaitMonitor):
             return False
         e = self._as_lifetime_error(e)  # a cap kill: transient, and its copy names the setting
         _transport_cause = _stream_transport_cause(e, _httpx)
-        _is_timeout = isinstance(e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout, StreamLifetimeExceeded)) or isinstance(_transport_cause, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout))
-        # ReadError: abort/reset mid-body (stale-kill shutdown under a parked reader, ECONNRESET) — retry loop owns it.
-        # anthropic.APIConnectionError: the Anthropic SDK wraps connect/read drops
-        # (incl. stale-kill aborts) in its own type, not httpx's.
-        _is_conn_err = isinstance(e, (_httpx.ConnectError, _httpx.ReadError, _httpx.RemoteProtocolError, ConnectionError,
-                                      *_anthropic_connection_error_types())) or isinstance(_transport_cause, (_httpx.ConnectError, _httpx.ReadError, _httpx.RemoteProtocolError))
+        _is_cert_err = (_transport_cause is not None and classify_api_error(
+            e, provider=str(getattr(self.agent, "provider", "") or ""), model=str(getattr(self.agent, "model", "") or "")).reason is FailoverReason.ssl_cert_verification)
+        _is_timeout = not _is_cert_err and (isinstance(e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout, StreamLifetimeExceeded)) or isinstance(_transport_cause, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout)))
+        # ReadError and Anthropic connection wrappers: the retry loop owns aborts and resets.
+        _is_conn_err = not _is_cert_err and (isinstance(e, (_httpx.ConnectError, _httpx.ReadError, _httpx.RemoteProtocolError, ConnectionError,
+                                      *_anthropic_connection_error_types())) or isinstance(_transport_cause, (_httpx.ConnectError, _httpx.ReadError, _httpx.RemoteProtocolError)))
         _is_stream_parse_err = self.agent._is_provider_stream_parse_error(e)
         _is_empty_stream = isinstance(e, EmptyStreamError)
         _is_sse_conn_err = not _is_timeout and not _is_conn_err and _is_sse_connection_error(e)
@@ -3728,6 +3728,12 @@ class _StreamingCall(StreamingWaitMonitor):
         empty stub and only sends the nudge (placeholder text leaked into the stitched
         response). A text-only death with 0 visible chars never gets here: the error
         handler reclassifies it as undelivered (#112419)."""
+        _cls = None
+        with contextlib.suppress(Exception):
+            _cls = classify_api_error(
+                error, provider=str(getattr(self.agent, "provider", "") or ""), model=str(getattr(self.agent, "model", "") or ""))
+        if (_cls is not None and _cls.reason == FailoverReason.region_blocked) or _is_gemini_terminal_interaction_eof(error):
+            raise error
         _partial_text = (getattr(self.agent, "_current_streamed_assistant_text", "") or "").strip() or None
         _partial_names = list(self.result.get("partial_tool_names") or [])
         if _partial_names:
@@ -3743,13 +3749,6 @@ class _StreamingCall(StreamingWaitMonitor):
             logger.warning(
                 "Partial stream dropped tool call(s) %s after %s chars of text; surfaced warning to user: %s",
                 _partial_names, len(_partial_text or ""), error)
-        # Classify the error before it is swallowed into the stub: the loop reads the
-        # content-filter tag and falls back; a context overflow must not be continued at all.
-        _cls = None
-        with contextlib.suppress(Exception):
-            from agent.error_classifier import classify_api_error
-            _cls = classify_api_error(
-                error, provider=str(getattr(self.agent, "provider", "") or ""), model=str(getattr(self.agent, "model", "") or ""))
         _reset_stale_streak(self.agent)  # deltas fired => provider responsive: clear the breaker
         # #106260: continuing after a context-overflow error re-sends a larger request into the
         # same overflow. Return an EMPTY stub marked terminal so the loop ends the turn instead.

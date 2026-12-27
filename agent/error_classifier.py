@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterator, Optional, Sequence
 
 from agent.error_classifier_missing_model import _MODEL_NOT_FOUND_MATCHERS
+from agent.gemini_stream_errors import _is_gemini_stream_truncation, _is_gemini_terminal_interaction_eof
 from agent.provider_error_resets import body_reset
 from agent.retry_utils import (
     _from_cause_chain, _status_of, parse_retry_after_seconds, provider_error_source, reset_delay_from_message, reset_envelope,
@@ -47,17 +48,6 @@ def _stream_transport_cause(error: BaseException, httpx: Any):
         return None
     cause = error.__cause__
     return cause if isinstance(cause, httpx.HTTPError) else None
-
-
-def _is_gemini_stream_truncation(error: BaseException) -> bool:
-    """Gemini generateContent or Interactions ended before its terminal event."""
-    message = str(error).strip().lower()
-    return (
-        getattr(error, "code", None) == "gemini_stream_error" and getattr(error, "status_code", None) is None
-        and (message == "gemini stream ended before a terminal finishreason"
-             or (message.startswith("gemini stream ended before interaction.completed (status ")
-                 and message.endswith(")")))
-    )
 
 
 # ── Error taxonomy ──────────────────────────────────────────────────────
@@ -1180,10 +1170,8 @@ def _by_transport(c: _Ctx) -> Optional[Verdict]:
     msg = c.msg
     if _is_gemini_stream_truncation(c.error):
         return _V_TIMEOUT
-    if getattr(c.error, "code", None) == "gemini_stream_error":
-        import httpx
-        if isinstance(_stream_transport_cause(c.error, httpx), (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError, httpx.TimeoutException)):
-            return _V_TIMEOUT
+    if _is_gemini_terminal_interaction_eof(c.error):
+        return _v(_R.format_error, retryable=False)
     # Cert failure → fail fast (checked first: also contains "[ssl:"); transient
     # alert → retry, before disconnects so a flaky handshake never compresses.
     ssl = _first_match(msg, ((_SSL_CERT_VERIFY_PATTERNS, _V_SSL_CERT), (_SSL_TRANSIENT_PATTERNS, _V_TIMEOUT)))
@@ -1209,6 +1197,10 @@ def _by_transport(c: _Ctx) -> Optional[Verdict]:
         return _V_CONTEXT_OVERFLOW if c.large_session(0.6, 120000, 200) else _V_TIMEOUT
     if any(p in msg for p in _PREMATURE_CLOSE_PATTERNS) and not c.status_code:
         return _V_TIMEOUT
+    if getattr(c.error, "code", None) == "gemini_stream_error":
+        import httpx
+        if isinstance(_stream_transport_cause(c.error, httpx), (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError, httpx.TimeoutException)):
+            return _V_TIMEOUT
     # Stale-call circuit breaker (_check_stale_giveup RuntimeError before any
     # network call): as ``unknown`` it would burn every retry instantly.
     if c.error_type == "RuntimeError" and "consecutive stale attempts" in msg and "aborting this call" in msg:
