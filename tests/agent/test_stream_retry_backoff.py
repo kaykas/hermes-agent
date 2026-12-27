@@ -85,6 +85,14 @@ def test_wrapped_gemini_transport_drop_retries_before_delivery():
     assert "error" not in call.result
 
 
+def test_gemini_premature_eof_retries_before_delivery():
+    call = _bare_call(_agent())
+    error = _GeminiStreamError("Gemini stream ended before a terminal finishReason")
+    with patch.object(cch, "_wait_stream_retry_backoff", lambda *a, **kw: True):
+        assert call._handle_stream_error(error, 0, max_retries=1) is True
+    assert "error" not in call.result
+
+
 @pytest.mark.parametrize("error", [
     _GeminiStreamError("blocked", code="gemini_prompt_blocked"),
     _GeminiStreamError("bad request", status_code=400),

@@ -28,8 +28,8 @@ from typing import Any, Callable, Dict, Optional
 
 from hermes_cli.timeouts import get_provider_default_stale_timeout, get_provider_request_timeout, get_provider_stale_timeout, get_stream_read_timeout
 from hermes_constants import PARTIAL_STREAM_STUB_ID, FINISH_REASON_LENGTH
-from agent.error_classifier import (FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE,
-    PROVIDER_STREAM_NON_JSON_ERROR_CODE, _extract_status_code, _stream_transport_cause)
+from agent.error_classifier import (FailoverReason, PROVIDER_STREAM_EMPTY_FRAME_ERROR_CODE, PROVIDER_STREAM_NON_JSON_ERROR_CODE,
+    _extract_status_code, _is_gemini_stream_truncation, _stream_transport_cause)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
 from agent.errors import EmptyStreamError
 from agent.chat_completion_local import _streams_llamacpp, stale_giveup
@@ -3536,7 +3536,7 @@ class _StreamingCall(StreamingWaitMonitor):
         _is_stream_parse_err = self.agent._is_provider_stream_parse_error(e)
         _is_empty_stream = isinstance(e, EmptyStreamError)
         _is_sse_conn_err = not _is_timeout and not _is_conn_err and _is_sse_connection_error(e)
-        _is_transient = _is_timeout or _is_conn_err or _is_sse_conn_err or _is_stream_parse_err
+        _is_transient = (_is_timeout or _is_conn_err or _is_sse_conn_err or _is_stream_parse_err or _is_gemini_stream_truncation(e))
 
         if not self.deltas_were_sent["yes"] and not getattr(self.agent, "_stream_options_unsupported", False) and _rejects_stream_options(e):
             # Nothing streamed yet: drop the usage extension on this route and re-open.

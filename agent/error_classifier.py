@@ -49,6 +49,21 @@ def _stream_transport_cause(error: BaseException, httpx: Any):
     return cause if isinstance(cause, httpx.HTTPError) else None
 
 
+def _is_gemini_stream_truncation(error: BaseException) -> bool:
+    """A native Gemini stream ended before its terminal finish event.
+
+    Forced socket shutdown can surface as a clean EOF, so this protocol truncation
+    has no httpx ``__cause__``. It is transient only before content is delivered;
+    the streaming retry loop retains its post-delivery duplication guard.
+    """
+    return (
+        getattr(error, "code", None) == "gemini_stream_error"
+        and getattr(error, "status_code", None) is None
+        and str(error).strip().lower()
+        == "gemini stream ended before a terminal finishreason"
+    )
+
+
 # ── Error taxonomy ──────────────────────────────────────────────────────
 class FailoverReason(enum.Enum):
     """Why an API call failed — determines recovery strategy."""
