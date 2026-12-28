@@ -11,7 +11,7 @@ from agent.context_compressor import (
     _SUMMARY_END_MARKER,
     _skill_pruned_marker,
 )
-from agent.context_compressor_tail import SKILL_SAFETY_RULE
+from agent.compaction.attempt import SKILL_SAFETY_RULE
 from agent.turn_context import build_api_messages
 from tests.agent.test_image_replay import _Agent
 from tests.fakes.fake_llm_provider import Text
@@ -96,7 +96,7 @@ def test_bound_reserves_safety_rule_for_full_budget():
     text = ("## Constraints\nKeep.\n## Completed Actions\n" + "z" * 40000 + "\n"
             + _skill_pruned_marker("fixture-skill"))
     from agent.context_compressor import _build_recovery_footer
-    from agent.context_compressor_tail import with_skill_safety_rule
+    from agent.compaction.attempt import with_skill_safety_rule
 
     bounded = cc._bounded_chat_history(text, footer=_build_recovery_footer("dm-cap-fixture", 9))
     ruled, _, _ = with_skill_safety_rule(bounded, [], [])

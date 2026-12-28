@@ -1856,7 +1856,7 @@ def _lean_replay_copy(agent, source, wire):
     from agent.context_compressor import (
         ContextCompressor, SUMMARY_PREFIX, _SUMMARY_END_MARKER, _LEAN_RECOVERY_HEADING,
     )
-    from agent.context_compressor_tail import _SKILL_SAFETY_SUFFIX
+    from agent.compaction.attempt import _SKILL_SAFETY_SUFFIX
     from tools.results import ARCHIVE_LIST_HEADING, _ARCHIVE_LIST_BLOCK_RE
 
     prefix, end = SUMMARY_PREFIX + "\n", "\n\n" + _SUMMARY_END_MARKER

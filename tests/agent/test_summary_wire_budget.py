@@ -6,7 +6,7 @@ from agent.context_compressor import (
     _build_recovery_footer,
     _skill_pruned_marker,
 )
-from agent.context_compressor_tail import _SKILL_SAFETY_SUFFIX
+from agent.compaction.attempt import _SKILL_SAFETY_SUFFIX
 from agent.turn_context import build_api_messages
 from tests.agent.test_image_replay import _Agent
 from tools.results import archive_list_for_summary, pruned_archive_refs

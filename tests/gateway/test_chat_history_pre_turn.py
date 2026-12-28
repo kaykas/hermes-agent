@@ -83,7 +83,7 @@ def test_oversize_summary_detached_path(tmp_path, surface, kind, chat):
     source = SimpleNamespace(
         platform=Platform(surface), chat_type=kind, chat_id=chat, thread_id=None
     )
-    agent = SimpleNamespace(context_compressor=cc, _compress_context=run)
+    agent = SimpleNamespace(context_compressor=cc, _compress_context=run, compression_in_place=True)
     try:
         asyncio.run(_drive_detached_hygiene(agent, source, db))
     finally:
