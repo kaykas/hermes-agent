@@ -155,12 +155,32 @@ def test_terminal_execution_cannot_be_rewritten(monkeypatch, tmp_path):
     assert executions.latest_execution("immutable")["status"] == "completed"
 
 
-def test_default_retention_preserves_daily_runs_at_fleet_volume():
-    from cron import executions
+def test_default_retention_preserves_daily_runs_at_fleet_volume(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    daily_rows = [
+        ("daily-old", "2026-12-26T07:00:00+00:00"),
+        ("daily-new", "2026-12-27T07:00:00+00:00"),
+    ]
+    fleet_rows = []
+    for index in range(4_000):
+        stamp = (
+            f"2026-12-28T{1 + index // 3_600:02d}:"
+            f"{(index // 60) % 60:02d}:{index % 60:02d}+00:00"
+        )
+        fleet_rows.append((f"fleet-{index}", "busy-fleet", stamp, stamp))
 
-    # A busy fleet can produce roughly 4,000 terminal rows in 24 hours.
-    # Keep enough history for two consecutive daily native executions.
-    assert executions.MAX_TERMINAL_EXECUTIONS >= 10_000
+    with executions._transaction() as conn:
+        conn.executemany(
+            """INSERT INTO executions
+               (id, job_id, source, process_id, pid, status, claimed_at, finished_at)
+               VALUES (?, ?, 'builtin', 'seed', 0, 'completed', ?, ?)""",
+            [(row_id, "daily-proof", stamp, stamp) for row_id, stamp in daily_rows]
+            + fleet_rows,
+        )
+        executions._prune_unlocked(conn)
+
+    retained = executions.list_executions(job_id="daily-proof", limit=2)
+    assert [row["id"] for row in retained] == ["daily-new", "daily-old"]
 
 
 def test_retention_bounds_terminal_history_but_preserves_inflight(monkeypatch, tmp_path):
