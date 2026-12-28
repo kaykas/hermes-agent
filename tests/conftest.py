@@ -284,6 +284,7 @@ from tests._fixtures.fake_llm import _module_fake_llm, fake_llm  # fixture regis
 from tests._fixtures.hermes_home import hermes_home  # fixture registers here
 from tests._fixtures.model_peer import model_peer  # fixture registers here
 from tests._fixtures.platform_gating import _platforms_gate_reason, _reject_contradictory_platform_marks
+from tests._fixtures.process_isolation import _isolate_process_discovery  # fixture registers here
 from tests._fixtures.pooled_hooks import (
     flush_pooled_report,
     maybe_shuffle_items,
@@ -421,6 +422,37 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     # guard for in-process code under test.
     monkeypatch.delenv("HERMES_STATE_DB_GUARD_BYPASS", raising=False)
 
+    # A checkout-owned .venv makes cmd_update's production handoff treat every
+    # temporary PROJECT_ROOT fixture as a foreign editable install. In-process
+    # unit tests are not launcher entries: keep that handoff out of them while
+    # leaving owning_install_root and real subprocess CLI coverage unchanged.
+    from hermes_cli import update_owning_install
+    monkeypatch.setattr(update_owning_install, "retarget_to_owning_install", lambda _root: None)
+
+    # Unit tests must not enumerate the operator's processes. On macOS a real
+    # psutil scan also reads foreign cwds under the real Hermes home, tripping
+    # the I/O guard before any worktree assertion runs. Preserve the contract
+    # for the current fixture process only; lock/PID tests keep their own fakes.
+    from hermes_cli import worktree_sweep
+
+    def _fixture_live_pids(roots, exclude):
+        import psutil
+
+        hits = {}
+        processes = [psutil.Process(os.getpid()), *psutil.Process(os.getpid()).children(recursive=True)]
+        for proc in processes:
+            if proc.pid in exclude:
+                continue
+            try:
+                root = worktree_sweep._inside(os.path.realpath(proc.cwd()), roots)
+            except (psutil.Error, OSError):
+                continue
+            if root is not None:
+                hits.setdefault(root, []).append(proc.pid)
+        return hits
+
+    monkeypatch.setattr(worktree_sweep, "_psutil_live_pids", _fixture_live_pids)
+
     # 3b. Multi-profile hosting is a process-global latch (``set_multiplex_active`` and the
     #     launch-env snapshot flip once and stay). A test that routes one RPC/request to a named
     #     profile would otherwise leave every later test in the file fail-closed (unscoped
@@ -507,6 +539,25 @@ def _standalone_serve_keeps_legacy_sessions(request, monkeypatch):
 def _isolate_hermes_home(_hermetic_environment):
     """Alias preserved for any test that yields this name explicitly."""
     return
+
+
+@pytest.fixture(autouse=True)
+def _isolate_profile_wrapper_discovery(_hermetic_environment, tmp_path, monkeypatch):
+    """Keep profile alias discovery away from the account's real wrapper directory."""
+    # Import here as well as patching already-loaded modules: several profile
+    # tests import list_profiles inside the test body, after fixtures have run.
+    from hermes_cli import profiles
+
+    original = profiles._get_wrapper_dir
+    account_wrapper_dir = Path.home() / ".local" / "bin"
+
+    def isolated_wrapper_dir():
+        current = original()
+        # A test's own Path.home()/HERMES_HOME override still wins. Only an
+        # unredirected account path is moved into this test's temporary home.
+        return tmp_path / ".local" / "bin" if current == account_wrapper_dir else current
+
+    monkeypatch.setattr(profiles, "_get_wrapper_dir", isolated_wrapper_dir)
 
 
 @pytest.fixture(autouse=True)

@@ -25,7 +25,7 @@ import os
 import time
 import threading
 import atexit
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Optional, Dict, Any, List
 
@@ -1492,7 +1492,8 @@ def _env_before_consent(plan: _ExecPlan, task_id: Optional[str]) -> Any:
         return _lookup_active_env(plan.effective_task_id, task_id, plan.backends)
 
 
-def _bounded_pre_exec_block(command: str, *, env: Any, plan: _ExecPlan, workdir: Optional[str], session_key: str) -> None:
+def _bounded_pre_exec_block(command: str, *, env: Any, plan: _ExecPlan, workdir: Optional[str], session_key: str,
+                            audit_command: Optional[str] = None) -> None:
     """:func:`_pre_exec_block` under the command's deadline (its psutil probe has wedged for an hour, #111922); no verdict
     fails CLOSED. ``env=None`` (a sandbox not started yet) is guarded through a cwd-only stand-in; /stop still reaches it."""
     env = SimpleNamespace(cwd=plan.cwd, host_cwd=plan.host_cwd) if env is None else env
@@ -1500,7 +1501,8 @@ def _bounded_pre_exec_block(command: str, *, env: Any, plan: _ExecPlan, workdir:
     token = acting_for_tid.set(threading.current_thread().ident)
     try:
         bounded = run_bounded_sync(lambda: _pre_exec_block(command, env=env, env_type=plan.env_type, cwd=plan.cwd,
-                                                           workdir=workdir, session_key=session_key),
+                                                           workdir=workdir, session_key=session_key,
+                                                           audit_command=audit_command),
                                    timeout, label="terminal.pre-exec-guard")
     finally:
         acting_for_tid.reset(token)
@@ -1658,18 +1660,27 @@ def _refuse_missing_local_workdir(workdir: str, env: Any) -> None:
 
 def _pre_exec_block(
     command: str, *, env: Any, env_type: str, cwd: str,
-    workdir: Optional[str], session_key: str,
+    workdir: Optional[str], session_key: str, audit_command: Optional[str] = None,
 ) -> None:
     """Raise :class:`_Rejected` with the blocked-result JSON when the command must not run.
 
     Order matters: gateway lifecycle first (protects the running gateway),
-    then the dangerous-workdir check, then the self-repo guard (local only).
+    then the multiplex-profile path guard, then the dangerous-workdir check, then the self-repo guard (local only).
+    ``audit_command`` is the pre-materialization text (heredoc bodies inline) when
+    :func:`_autocorrect_terminal_call` moved a heredoc body into a scratch file: the content
+    guards scan it so a materialized body is never hidden from them; the heredoc-size and
+    scratch-compile guards judge the command that actually runs.
     """
+    scan = audit_command or command
     blocked = gateway_lifecycle_block(
-        command=command, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=session_key,
+        command=scan, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=session_key,
     )
     if blocked:
         raise _Rejected(blocked)
+    from tools.profile_path_guard import check_command, check_path
+    profile_error = check_command(scan) or (check_path(workdir) if workdir else None)
+    if profile_error:
+        raise _Rejected(_error_json(profile_error, status="blocked"))
     if workdir:
         workdir_error = _validate_workdir(workdir)
         if workdir_error:
@@ -1678,10 +1689,18 @@ def _pre_exec_block(
             raise _Rejected(_error_json(workdir_error, status="blocked"))
         _refuse_missing_local_workdir(workdir, env)
     if env_type == "local":
-        blocked = (self_repo_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key)
-                   or locked_skill_block(command=command, cwd=cwd, workdir=workdir, session_key=session_key))
+        from tools.cli_mutation_guard import cli_mutation_block
+        cli_error = cli_mutation_block(scan, cwd=workdir or cwd)
+        if cli_error:
+            raise _Rejected(_error_json(cli_error, status="blocked", retryable=False))
+        blocked = (self_repo_block(command=scan, cwd=cwd, workdir=workdir, session_key=session_key)
+                   or locked_skill_block(command=scan, cwd=cwd, workdir=workdir, session_key=session_key))
         if blocked:
             raise _Rejected(blocked)
+        from tools.terminal_heredoc_scratch_guard import reject_python_heredoc, require_scratch_py_compile
+        scratch_error = reject_python_heredoc(command) or require_scratch_py_compile(command)
+        if scratch_error:
+            raise _Rejected(_error_json(scratch_error, status="blocked", retryable=False))
 
 
 _PTY_DISABLED_REASON = (
@@ -1713,6 +1732,77 @@ def _degraded_result(e: EnvironmentConnectionError, task_id: Optional[str]) -> s
     }, ensure_ascii=False)
 
 
+@dataclass
+class _Autocorrection:
+    """A terminal call after the unambiguous, semantics-preserving rewrites."""
+    command: Any
+    workdir: Optional[str]
+    audit_command: Optional[str] = None  # pre-materialization text for the content guards
+    notes: list[str] = field(default_factory=list)
+    error: Optional[str] = None  # blocked-result JSON: the command must not run
+
+
+def _is_local_backend(_host_local: bool) -> bool:
+    if _host_local:
+        return True
+    try:
+        return _get_env_config()["env_type"] == "local"
+    except Exception:
+        logger.debug("terminal env config unavailable for autocorrection", exc_info=True)
+        return False
+
+
+def _autocorrect_terminal_call(command: Any, workdir: Optional[str], _host_local: bool) -> _Autocorrection:
+    """Rewrite what a guard would only refuse with fixed advice, when the rewrite cannot change
+    what runs. Local backend only: the rewrites read and write host paths. A multiplex profile's
+    nonexistent ``~/.openclaw/agents/<profile>/...`` path (command and workdir) becomes its Hermes
+    profile home; long Python stdin heredocs run from a content-addressed, py_compiled scratch
+    file (identical stdin)."""
+    fix = _Autocorrection(command=command, workdir=workdir)
+    if not isinstance(command, str) or not _is_local_backend(_host_local):
+        return fix
+    from tools.profile_path_guard import rewrite_command, rewrite_path
+    command, profile_note = rewrite_command(command)
+    if workdir:
+        fix.workdir, workdir_note = rewrite_path(workdir)
+        profile_note = " ".join(n for n in (profile_note, workdir_note) if n) or None
+    if profile_note:
+        fix.command = command
+        fix.notes.append(profile_note)
+        logger.info("terminal: %s", profile_note)
+    from tools.terminal_heredoc_scratch_guard import materialize_python_heredocs
+    try:
+        rewritten, note, error = materialize_python_heredocs(command)
+    except OSError as exc:  # scratch dir unwritable: keep the original and let the guard advise
+        logger.warning("python heredoc materialization failed: %s", exc)
+        return fix
+    if error:
+        fix.error = _error_json(error, status="blocked", retryable=False)
+        return fix
+    if note:
+        fix.audit_command, fix.command = command, rewritten
+        fix.notes.append(note)
+        logger.info("terminal: %s", note)
+    return fix
+
+
+def _with_autocorrect_notes(result_json: str, notes: list[str]) -> str:
+    """Attach the autocorrection notes as the result's ``note`` field (appended to one already
+    there). A non-JSON result is returned unchanged; the notes were logged."""
+    if not notes:
+        return result_json
+    try:
+        data = json.loads(result_json)
+    except (TypeError, ValueError):
+        return result_json
+    if not isinstance(data, dict):
+        return result_json
+    text = " ".join(notes)
+    existing = data.get("note")
+    data["note"] = f"{existing} {text}" if isinstance(existing, str) and existing else text
+    return json.dumps(data, ensure_ascii=False)
+
+
 def terminal_tool(
     command: str,
     background: bool = False,
@@ -1728,6 +1818,42 @@ def terminal_tool(
     _completion_output_chars: int = 0,
     heartbeat: int = 0,
     persist_on_release: bool = False,
+) -> str:
+    """Execute *command* in the configured terminal environment; returns a JSON string.
+
+    Eligible heredocs are materialized before execution. Content guards still inspect the
+    original command, and the correction is reported in the result's ``note``.
+    See :func:`_terminal_tool_impl` for the parameters.
+    """
+    fix = _autocorrect_terminal_call(command, workdir, _host_local)
+    if fix.error:
+        return fix.error
+    result = _terminal_tool_impl(
+        fix.command, background=background, timeout=timeout, task_id=task_id, session_id=session_id,
+        force=force, workdir=fix.workdir, pty=pty, notify_on_complete=notify_on_complete,
+        watch_patterns=watch_patterns, _host_local=_host_local,
+        _completion_output_chars=_completion_output_chars, heartbeat=heartbeat,
+        persist_on_release=persist_on_release, _audit_command=fix.audit_command,
+    )
+    return _with_autocorrect_notes(result, fix.notes)
+
+
+def _terminal_tool_impl(
+    command: str,
+    background: bool = False,
+    timeout: Optional[int] = None,
+    task_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+    force: bool = False,
+    workdir: Optional[str] = None,
+    pty: bool = False,
+    notify_on_complete: bool = False,
+    watch_patterns: Optional[list[str]] = None,
+    _host_local: bool = False,
+    _completion_output_chars: int = 0,
+    heartbeat: int = 0,
+    persist_on_release: bool = False,
+    _audit_command: Optional[str] = None,
 ) -> str:
     """Execute *command* in the configured terminal environment; returns a JSON string.
 
@@ -1762,6 +1888,14 @@ def terminal_tool(
             # From here on this IS a background=true call for the stripped command: every guard
             # below (lifecycle, workdir, self-repo, dangerous-command approval) sees what runs.
             command, background = auto_bg, True
+        if not background:
+            from tools.terminal_timeout_retry import reject_unchanged_timeout
+            retry_error = reject_unchanged_timeout(
+                task_id=plan.effective_task_id, command=command,
+                workdir=workdir or plan.cwd or "", timeout=timeout, background=False,
+            )
+            if retry_error:
+                raise _Rejected(_error_json(retry_error, exit_code=124, status="blocked"))
         env = _env_before_consent(plan, task_id)
         # _lookup_active_env stamps whichever of the two keys holds the env.
         from terminal_backends.environment import shell_state_scope
@@ -1772,13 +1906,16 @@ def terminal_tool(
             # no session is bound.
             session_key = get_current_session_key(default="") or (task_id or "")
             cwd_key = session_cwd_key(task_id)
-            _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key)
+            _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key,
+                                    audit_command=_audit_command)
             # Pre-exec security checks (floors + dangerous command detection);
             # force: the caller already vetted the command; the floor still runs.
-            verdict = _run_approval_guards(command, env_type, plan.config, force=force)
+            # Keep the original heredoc body visible to every approval guard.
+            verdict = _run_approval_guards(_audit_command or command, env_type, plan.config, force=force)
             if env is None:  # the stand-in had no backend to read a script the command names from; read it now
                 env = _acquire_env(plan, task_id)
-                _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key)
+                _bounded_pre_exec_block(command, env=env, plan=plan, workdir=workdir, session_key=cwd_key,
+                                        audit_command=_audit_command)
 
             pty_disabled = pty and _command_requires_pipe_stdin(command)
             if plan.promoted_from_foreground_timeout is not None:
@@ -1801,12 +1938,18 @@ def terminal_tool(
                 if plan.promoted_from_foreground_timeout is not None:
                     result = _with_promoted_note(result, plan.promoted_from_foreground_timeout)
                 return _metered(None if _host_local else plan, result)
-            return _metered(None if _host_local else plan, _run_foreground(
+            result = _run_foreground(
                 command, env, plan,
                 task_id=task_id, session_id=session_id, session_key=session_key, cwd_key=cwd_key,
                 workdir=workdir, approval_note=verdict.note, clear_interrupt=verdict.approved_run,
                 metered=not _host_local,
-            ))
+            )
+            from tools.terminal_timeout_retry import record_outcome
+            record_outcome(
+                task_id=effective_task_id, command=command,
+                workdir=workdir or plan.cwd or "", timeout=timeout, result_json=result,
+            )
+            return _metered(None if _host_local else plan, result)
     except _Rejected as r:
         return r.result_json
     except EnvironmentConnectionError as e:

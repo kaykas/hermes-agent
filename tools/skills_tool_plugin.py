@@ -94,6 +94,7 @@ def _serve_skill_file(
         return _fail(path_error, **extra)
     # is_file(), not exists(): a bare directory must take the not-found branch.
     if not source.is_file():
+        logger.info("skill_view miss: %r (file)", label)
         listing = {} if not list_available else {
             "available_files": _available_skill_files(skill_root),
             "hint": "Use one of the available file paths listed above"}
@@ -158,7 +159,8 @@ def _serve_plugin_skill(
         return _fail(f"Skill '{qualified_name}' is not supported on this platform.",
                      readiness_status=SkillReadinessStatus.UNSUPPORTED.value)
     if file_path:
-        return _serve_skill_file(skill_md.parent, file_path, qualified_name, read_error_prefix=True, plugin=qualified_name)
+        return _serve_skill_file(skill_md.parent, file_path, qualified_name, read_error_prefix=True, list_available=True,
+                                 plugin=qualified_name)
     if any(p in content.lower() for p in _INJECTION_PATTERNS):
         logger.warning(
             "Plugin skill '%s:%s' contains patterns that may indicate prompt injection", namespace, bare)

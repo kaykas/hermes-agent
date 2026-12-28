@@ -4772,6 +4772,19 @@ def test_startup_runtime_does_not_call_network_detector(monkeypatch):
     assert provider in {None, "anthropic"}
 
 
+def _patch_prompt_threads(monkeypatch, fake_thread):
+    """Fake only prompt workers; unrelated threads (storage scans, discovery) stay real."""
+    real_thread = threading.Thread
+
+    def selective_thread(*args, **kwargs):
+        name = str(kwargs.get("name") or "")
+        if name.startswith(("prompt-submit-", "prompt-turn-")):
+            return fake_thread(*args, **kwargs)
+        return real_thread(*args, **kwargs)
+
+    monkeypatch.setattr(server.threading, "Thread", selective_thread)
+
+
 def _session(agent=None, **extra):
     return {
         "agent": agent if agent is not None else types.SimpleNamespace(),

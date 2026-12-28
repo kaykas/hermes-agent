@@ -5,7 +5,40 @@ from __future__ import annotations
 import argparse
 from typing import Callable
 
+from hermes_cli._parser import HermesArgumentParser
 from hermes_cli.subcommands._shared import add_accept_hooks_flag
+
+
+class _CronCommandParser(HermesArgumentParser):
+    """``strict_flags`` subcommands refuse an unknown flag themselves, naming their valid flags.
+
+    Left to the top-level parser, ``hermes cron edit <id> --json`` fails with the ROOT usage and a
+    bare "unrecognized arguments", so an agent cannot see which flags the subcommand takes."""
+
+    def __init__(self, *args, strict_flags: bool = False, **kwargs):
+        self.strict_flags = strict_flags
+        super().__init__(*args, **kwargs)
+
+    def valid_flags(self) -> list[str]:
+        return sorted({opt for action in self._actions for opt in action.option_strings
+                       if opt.startswith("--") and action.help != argparse.SUPPRESS})
+
+    def parse_known_args(self, args=None, namespace=None):
+        parsed, unknown = super().parse_known_args(args, namespace)
+        if self.strict_flags and (flags := [a for a in unknown if a.startswith("-") and a != "-"]):
+            self.error(f"unrecognized arguments: {' '.join(flags)}. "
+                       f"Valid flags for `{self.prog}`: {', '.join(self.valid_flags())}")
+        return parsed, unknown
+
+
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {value!r}")
+    return number
 
 
 def _flag(parser, *names, help, **kw):
@@ -44,10 +77,14 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     """Attach the ``cron`` subcommand (and its sub-actions) to ``subparsers``."""
     cron_parser = subparsers.add_parser(
         "cron", help="Cron job management", description="Manage scheduled tasks")
-    cron_subparsers = cron_parser.add_subparsers(dest="cron_command")
+    cron_subparsers = cron_parser.add_subparsers(dest="cron_command", parser_class=_CronCommandParser)
 
-    cron_list = cron_subparsers.add_parser("list", help="List scheduled jobs")
+    cron_list = cron_subparsers.add_parser("list", help="List scheduled jobs", strict_flags=True)
     _flag(cron_list, "--all", help="Include disabled and completed jobs")
+    _flag(cron_list, "--json", help="Print the jobs as a JSON array (id, name, enabled, state, "
+          "schedule, next_run_at, last_run_at, last_status, deliver, profile)")
+    cron_list.add_argument("--limit", type=_positive_int, metavar="N",
+                           help="Show only the first N jobs")
 
     cron_create = cron_subparsers.add_parser(
         "create", aliases=["add"], help="Create a scheduled job")
@@ -135,7 +172,7 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
         help="Create disabled in one write; resume to schedule, or explicitly run now.")
     cron_create.add_argument("--paused-reason", help="Auditable reason; requires --paused.")
 
-    cron_edit = cron_subparsers.add_parser("edit", help="Edit an existing scheduled job")
+    cron_edit = cron_subparsers.add_parser("edit", help="Edit an existing scheduled job", strict_flags=True)
     cron_edit.add_argument("job_id", help="Job ID to edit")
     cron_edit.add_argument("--schedule", help="New schedule")
     cron_edit.add_argument("--prompt", help="New prompt/task instruction")

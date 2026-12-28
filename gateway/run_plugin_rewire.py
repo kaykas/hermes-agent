@@ -159,6 +159,9 @@ def reload_plugins_verb(runner: Any, loop: asyncio.AbstractEventLoop) -> Callabl
             names = sorted(manager._plugins)
             activations = activation_summaries(manager) + dependency_blocked_summaries(manager)
         _reconcile_plugin_mcp_servers(runner, requested)
+        # Fleet: re-wire live adapters explicitly, even when the plugin reloaded in place and no
+        # loaded/reloaded event fired; queued before _settle_platforms reads the live adapters.
+        _on_loop(loop, _rewire_adapters(runner, profile_name, requested if profile_name else None), 5.0)
         return {"reloaded": True, "home": str(requested), "plugins": names, "activations": activations,
                 **_settle_platforms(runner, loop, profile_name, before)}
 
@@ -425,6 +428,12 @@ def _settle_platforms(runner: Any, loop: asyncio.AbstractEventLoop, profile_name
     restarted = sorted(str(getattr(platform, "value", platform)) for platform, adapter in after.items()
                        if platform in before and before[platform] is not adapter)
     return {"adapters_rewired": len(after), "platforms_restarted": restarted, "platforms_pending": pending}
+
+
+async def _rewire_adapters(runner: Any, profile_name: Optional[str], profile_home: Optional[Path] = None) -> int:
+    """Ensure live adapters for the profile are re-wired even when reload-plugins reloaded an existing
+    plugin in place (no loaded/reloaded event). Runs on the gateway loop."""
+    return runner._rewire_plugin_handlers(profile_name, profile_home)
 
 
 async def _live_adapters(runner: Any, profile_name: Optional[str]) -> dict:

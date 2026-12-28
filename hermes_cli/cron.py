@@ -195,19 +195,49 @@ def _unverified_targets(unverified) -> str:
 _STATE_BADGES = {"paused": ("[paused]", Colors.YELLOW), "completed": ("[completed]", Colors.BLUE)}
 
 
-def cron_list(show_all: bool = False):
-    """List all scheduled jobs."""
+def _job_json(job: dict[str, Any], profile: str) -> dict[str, Any]:
+    """The ``cron list --json`` record for one job."""
     from cron.jobs import effective_job_state
-    _store_report, jobs = _probe_then_list_jobs(include_disabled=True, brief=True)
+    schedule = job.get("schedule")
+    deliver = job.get("deliver") or ["local"]
+    return {
+        "id": job.get("id"),
+        "name": job.get("name"),
+        "enabled": bool(job.get("enabled", True)),
+        "state": effective_job_state(job),
+        "schedule": job.get("schedule_display") or (
+            schedule.get("value") if isinstance(schedule, dict) else schedule),
+        "next_run_at": job.get("next_run_at"),
+        "last_run_at": job.get("last_run_at"),
+        "last_status": job.get("last_status"),
+        "deliver": deliver if isinstance(deliver, (list, str)) else str(deliver),
+        "profile": job.get("profile") or profile,
+    }
+
+
+def cron_list(show_all: bool = False, as_json: bool = False, limit: Optional[int] = None):
+    """List all scheduled jobs (``as_json``: a JSON array on stdout; ``limit``: the first N)."""
+    import contextlib
+    from cron.jobs import effective_job_state
+    # JSON mode keeps stdout parseable: the unwritable-store warning goes to stderr.
+    with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
+        _store_report, jobs = _probe_then_list_jobs(include_disabled=True, brief=True)
     if jobs is None:
-        return
+        return 1 if as_json else None
     if not show_all:
         jobs = [
             job for job in jobs
             if job.get("enabled", True) or effective_job_state(job) == "paused"
         ]
+    total = len(jobs)
+    if limit is not None:
+        jobs = jobs[:limit]
 
     from hermes_cli.profiles import get_active_profile_name
+    if as_json:
+        profile = get_active_profile_name()
+        print(json.dumps([_job_json(job, profile) for job in jobs], indent=2, default=str))
+        return None
     if not jobs:
         print(color(f"No scheduled jobs in profile '{get_active_profile_name()}'.\n"
                     "Create one with 'hermes cron create ...' or the /cron command in chat.", Colors.DIM))
@@ -225,6 +255,8 @@ def cron_list(show_all: bool = False):
         for line in _job_warnings(job):
             print(f"    {line}")
         print()
+    if len(jobs) < total:
+        print(color(f"Showing {len(jobs)} of {total} jobs (--limit {limit}).", Colors.DIM))
 
     _warn_if_gateway_not_running()
 
@@ -1067,7 +1099,8 @@ def cron_cancel(args) -> int:
 
 # Late-bound lambdas keep module-level monkeypatching working; list/status/runs return None -> 0.
 _CRON_SUBCOMMANDS = {
-    "list": lambda a: cron_list(getattr(a, "all", False)) or 0,
+    "list": lambda a: cron_list(getattr(a, "all", False), as_json=bool(getattr(a, "json", False)),
+                                limit=getattr(a, "limit", None)) or 0,
     "status": lambda a: cron_status() or 0,
     "doctor": lambda a: cron_doctor(),
     "tick": lambda a: cron_tick(),

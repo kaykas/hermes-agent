@@ -14,6 +14,7 @@ Webapp instead of the configured one (``hermes_cli.dashboard_auth.listener_clien
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Callable, Optional
 
 from hermes_cli.dashboard_auth import (
@@ -228,11 +229,43 @@ def _settings() -> dict:
             "token_leeway": parse_leeway(section.get("token_leeway"))}
 
 
+def _is_root_hermes_home() -> bool:
+    """Only the launch root owns global dashboard auth; multiplex profiles are guests.
+
+    Custom and isolated roots are launch roots too. Comparing against a literal
+    ``~/.hermes`` mistakes every such process for a guest and leaves its public
+    listener without the provider that its own configuration registered.
+    """
+    from hermes_constants import get_default_hermes_root, get_process_hermes_home
+
+    return (get_process_hermes_home().resolve(strict=False)
+            == get_default_hermes_root().resolve(strict=False))
+
+
+def _is_guest_manager_scope(ctx) -> bool:
+    """A multiplex host loads each child profile's plugins in the launch-root process, so the
+    process home says root while the manager scope is the child. The host refuses dashboard-auth
+    from that scope with a WARNING on every load; skip here quietly instead."""
+    scope = getattr(getattr(ctx, "_manager", None), "scope_key", None)
+    if not isinstance(scope, str) or not scope:
+        return False
+    from hermes_constants import get_process_hermes_home, hermes_home_key
+
+    return scope != hermes_home_key(get_process_hermes_home())
+
+
 def register(ctx) -> None:
     """Register ``NousDashboardAuthProvider`` when a client_id is configured."""
     global LAST_SKIP_REASON
-    listener_client.offer(_swap_provider)
     LAST_SKIP_REASON = ""
+    if not _is_root_hermes_home() or _is_guest_manager_scope(ctx):
+        LAST_SKIP_REASON = (
+            f"dashboard-auth-nous is root-only; skipping duplicate registration for "
+            f"HERMES_HOME={os.environ.get('HERMES_HOME', '')}"
+        )
+        logger.debug("%s: %s", _TAG, LAST_SKIP_REASON)
+        return
+    listener_client.offer(_swap_provider)
     kwargs, LAST_SKIP_REASON = register_provider(ctx, logger, _TAG, NousDashboardAuthProvider, _settings)
     if kwargs is not None:
         logger.info(

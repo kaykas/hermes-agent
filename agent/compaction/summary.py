@@ -62,6 +62,7 @@ from agent.compaction.stubs import (
     _PRUNE_MIN_CHARS,
     _PRUNED_TOOL_PLACEHOLDER,
     _extract_pruned_skill_names,
+    _skill_pruned_marker,
     elide,
     fallback_tool_action,
     unfinished_outcome,
@@ -78,6 +79,7 @@ from session_rules.checkpoints import newest_checkpoint_carrier, without_checkpo
 from session_rules.turns import (
     COMPRESSED_SUMMARY_METADATA_KEY,
     HISTORICAL_TASK_HEADING,
+    SUMMARY_PREFIX,
     _DB_PERSISTED_MARKER,
     _HISTORICAL_TASK_SECTION_RE,
     _MERGED_PRIOR_CONTEXT_HEADER,
@@ -995,12 +997,54 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             logger.info("Lean tail: demoted %d stale tool result(s)", demoted)
         return result
 
+    telegram_dm_summary_chars = 0  # opt-in; only the gateway sets this on eligible chats
+
+    def _bounded_chat_history(self, text: str, *, footer: str = "") -> str:
+        """Bound the rolling body, never the live tail, provenance envelope or archive."""
+        limit = self.telegram_dm_summary_chars
+        if not limit:
+            return text
+        # Reserve exact reload markers and the recovery pointer before trimming prose.
+        names = _extract_pruned_skill_names(text)[:_MAX_PRUNED_SKILL_MARKERS]
+        suffix = _reinject_pruned_skill_markers("", names) + footer
+        # Assembly appends the skill safety rule after this bound; reserve it so the stored
+        # checkpoint (excluding the generated archive list, which only the request copy omits) fits.
+        from agent.compaction.attempt import _SKILL_SAFETY_SUFFIX
+        available = limit - len(suffix) - len(_SKILL_SAFETY_SUFFIX)
+        if available < 6000:
+            raise ValueError("not enough room for safe history and skill recovery")
+        body = text
+        for name in names:
+            body = body.replace(_skill_pruned_marker(name), "")
+        body = body.strip()
+        if len(body) > available:
+            # Old handoffs can contain a very long numbered log before live constraints.
+            parts = re.split(r"(?m)(?=^## )", body)
+            priority = (HISTORICAL_TASK_HEADING, "## Constraints", "## Active State", "## Blocked",
+                        "## Key Decisions", "## Goal", "## Critical Context", "## Unverified")
+            kept = []
+            for title in priority:
+                part = next((p for p in parts if p.startswith(title)), "")
+                if part and available > 512:
+                    chunk = elide(part.strip(), min(2000, available - 2))
+                    kept.append(chunk)
+                    available -= len(chunk) + 2
+            other = "".join(p for p in parts if not p.startswith(priority)).strip()
+            if other and available > 512:
+                kept.append(elide(other, available - 2))
+            body = "\n\n".join(kept)
+        return body + suffix
+
     def _augment_summary_lean(self, summary: str, turns_to_summarize: list[dict[str, Any]]) -> str:
         """Append deterministic lean-mode sections to a summary; legacy mode only quotes the opening requests when no newer one was compacted."""
         if getattr(self, "tail_mode", "lean") != "lean":
             if _LEAN_USER_MESSAGES_HEADING in summary or self._transcript_has_real_user_turn([m for m in turns_to_summarize if not is_before_summary(m)]):
                 return summary
             return summary + _redact_compaction_text(_build_verbatim_user_section(turns_to_summarize, opening_only=True))
+        if self.telegram_dm_summary_chars:
+            prefix = SUMMARY_PREFIX + "\n" if summary.startswith(SUMMARY_PREFIX) else ""
+            footer = _build_recovery_footer(self._session_id, len(turns_to_summarize))
+            return prefix + self._bounded_chat_history(summary.removeprefix(prefix), footer=footer)
         for heading, build in (
             (_LEAN_ANCHOR_HEADING, lambda: _redact_compaction_text(_build_anchor_index(turns_to_summarize))),
             (_LEAN_USER_MESSAGES_HEADING, lambda: _redact_compaction_text(_build_verbatim_user_section(turns_to_summarize))),
@@ -1270,6 +1314,22 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             "summary — replace any that appear with [REDACTED]. Note that credentials were present, but do "
             "not preserve their values."
         )
+        if self.telegram_dm_summary_chars:
+            # Replace the running log instead of asking the model to expand it on every pass.
+            instructions = (
+                _summarizer_preamble + "\nWrite a replacement checkpoint under 2000 tokens. "
+                "Keep current restrictions, corrections, unresolved work, exact identifiers and verified outcomes. "
+                "Omit historical logs, resolved detail and repeated material. Older turns are searchable.\n"
+                f"{HISTORICAL_TASK_HEADING}\n{_section['historical_task']}\n"
+                f"## Goal\n{_section['goal']}\n## Constraints & Preferences\n{_section['constraints']}\n"
+                "## Active State\n## Blocked\n## Key Decisions\n## Unverified / Working Hypotheses\n"
+                + self._temporal_anchoring_rule()
+            )
+            if focus_topic:
+                instructions += f"\nPrioritize this topic within the same limit: {focus_topic}"
+            previous = self._bounded_chat_history(self._previous_summary or "")
+            material = f"PREVIOUS SUMMARY:\n{previous}\n\nNEW TURNS:\n{content_to_summarize}{_memory_section}"
+            return [{"role": "system", "content": instructions}, {"role": "user", "content": material}]
         # Lean mode folds the session log into this SAME single request (one aux call).
         _session_log_section = ""
         if getattr(self, "tail_mode", "lean") == "lean":
