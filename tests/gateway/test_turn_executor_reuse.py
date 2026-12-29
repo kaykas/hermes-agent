@@ -20,6 +20,16 @@ from tests.waiting import wait_until
 from gateway.turn_executor import _UnboundedThreadExecutor
 
 
+@pytest.fixture(autouse=True)
+def _isolate_early_recovery(monkeypatch):
+    """Keep linked-worktree imports away from the production repo's update markers."""
+    from hermes_cli import _early_recovery as recovery
+    from pm import environments
+
+    monkeypatch.setattr(recovery, "restore_interrupted_pull", lambda _root: False)
+    monkeypatch.setattr(environments, "activate_dependencies", lambda _root: None)
+
+
 def _wait_parked(ex, n=1):
     deadline = time.monotonic() + 5
     while len(getattr(ex, "_idle", ())) < n:  # a thread-per-item executor never parks one
@@ -182,5 +192,47 @@ def test_shutdown_waits_for_a_starting_worker_and_drops_queued_items(monkeypatch
             await queued
         hold.set()
         assert await starting is True
+
+    asyncio.run(scenario())
+
+
+def test_shutdown_deadline_covers_a_blocked_starter(monkeypatch):
+    """A stuck starter must not bypass the drain deadline or permit a SessionDB close."""
+    runner, ex = _runner_executor()
+    real_start = threading.Thread.start
+    entered, release = threading.Event(), threading.Event()
+
+    def held_start(self):
+        if self.name.startswith("hermes-gateway_"):
+            entered.set()
+            assert release.wait(10)
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", held_start)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        starting = loop.run_in_executor(ex, lambda: "ran")
+        await asyncio.to_thread(entered.wait, 5)
+        live, elapsed = [], []
+        started = time.monotonic()
+
+        def stop():
+            try:
+                live.append(runner._shutdown_executor(drain_timeout=0.1))
+            finally:
+                elapsed.append(time.monotonic() - started)
+
+        stopper = threading.Thread(target=stop)
+        real_start(stopper)
+        try:
+            await asyncio.to_thread(stopper.join, 1.5)
+            assert not stopper.is_alive(), "blocked starter outlived the supplied drain timeout"
+            assert elapsed[0] < 1.0
+            assert live == [1], "an unregistered worker must conservatively block SessionDB close"
+        finally:
+            release.set()
+            await asyncio.to_thread(stopper.join, 5)
+            assert await starting == "ran"
 
     asyncio.run(scenario())

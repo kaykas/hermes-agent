@@ -28,6 +28,35 @@ def drain_workers(workers, drain_timeout: float) -> int:
     return sum(1 for worker in workers if worker.is_alive())
 
 
+def _stop_pool(executor, starter_timeout: float | None = None) -> list:
+    """Shut ``executor`` down without waiting for workers; bound a custom starter join too."""
+    if executor is None:
+        return []
+    if getattr(executor, "_starter", None) is not None:
+        executor.shutdown(wait=False, cancel_futures=True, starter_timeout=starter_timeout)
+    else:
+        try:
+            executor.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            executor.shutdown(wait=False)
+    return list(getattr(executor, "_threads", None) or ())
+
+
+def drain_pools(pools, drain_timeout: float) -> int:
+    """Stop and drain all pools under one deadline, including their custom starters."""
+    deadline = time.monotonic() + max(float(drain_timeout or 0.0), 0.0)
+    workers = []
+    starter_pending = False
+    for pool in pools:
+        workers.extend(_stop_pool(pool, max(0.0, deadline - time.monotonic())))
+        starter = getattr(pool, "_starter", None)
+        starter_pending = starter_pending or bool(starter and starter.is_alive())
+    live = drain_workers(workers, max(0.0, deadline - time.monotonic()))
+    # A starter that outlived its bounded join may register another worker after the snapshot.
+    # Stay conservative even if it exits during the worker drain: SessionDB must remain open.
+    return max(live, 1) if starter_pending else live
+
+
 def _on_event_loop() -> bool:
     try:
         asyncio.get_running_loop()
@@ -186,17 +215,17 @@ class _UnboundedThreadExecutor(concurrent.futures.Executor):
             # submit() claimed this worker as the timeout fired: its item is already on the way.
             return worker.inbox.get()
 
-    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False):
-        # Nothing waits for a worker. Items the starter has not started yet were accepted: they run,
-        # unless cancel_futures drops them, as ThreadPoolExecutor drops its queued work. Either way the
-        # starter is done before _threads is read, so callers reading it after shutdown(wait=False)
-        # (GatewayRunner._stop_pool) see every item that will run.
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False, starter_timeout: float | None = None):
+        # Nothing waits for a worker unless wait=True. Items the starter has not started yet were
+        # accepted: they run, unless cancel_futures drops them. Normally the starter is done before
+        # _threads is read. A gateway stop may bound that join; its caller then treats a live starter
+        # as a possible unregistered worker so SessionDB handles stay open.
         with self._lock:
             self._shutdown = True
             self._cancel_queued = cancel_futures
             idle, self._idle = self._idle, []
         self._to_start.put(None)
-        self._starter.join()
+        self._starter.join(starter_timeout)
         with self._lock:
             threads = list(self._threads)
         for worker in idle:
