@@ -28,6 +28,37 @@ def drain_workers(workers, drain_timeout: float) -> int:
     return sum(1 for worker in workers if worker.is_alive())
 
 
+def _stop_pool(executor, starter_timeout: float | None = None) -> tuple[list, int]:
+    """Shut down without waiting; atomically snapshot busy threads and accepted starts."""
+    if executor is None:
+        return [], 0
+    if getattr(executor, "_starter", None) is not None:
+        executor.shutdown(wait=False, cancel_futures=True, starter_timeout=starter_timeout)
+        with executor._lock:
+            return list(executor._threads), executor._start_pending
+    else:
+        try:
+            executor.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            executor.shutdown(wait=False)
+    return list(getattr(executor, "_threads", None) or ()), 0
+
+
+def drain_pools(pools, drain_timeout: float) -> int:
+    """Stop and drain all pools under one deadline, including their accepted starts."""
+    deadline = time.monotonic() + max(float(drain_timeout or 0.0), 0.0)
+    workers = []
+    start_pending = 0
+    for pool in pools:
+        pool_workers, pool_pending = _stop_pool(pool, max(0.0, deadline - time.monotonic()))
+        workers.extend(pool_workers)
+        start_pending += pool_pending
+    live = drain_workers(workers, max(0.0, deadline - time.monotonic()))
+    # A start pending in the atomic snapshot may register a worker after the thread list.
+    # An idle starter with no accepted start contributes nothing, even when join(0) leaves it alive.
+    return live + start_pending
+
+
 def _on_event_loop() -> bool:
     try:
         asyncio.get_running_loop()
@@ -77,6 +108,7 @@ class _UnboundedThreadExecutor(concurrent.futures.Executor):
         self._n = 0
         self._idle_timeout = idle_timeout
         self._to_start: queue.SimpleQueue = queue.SimpleQueue()
+        self._start_pending = 0  # accepted loop-side items through worker registration, under _lock
         self._cancel_queued = False  # shutdown(cancel_futures=True): drop items not started yet
         # Started here, once per executor, so no loop-side submit starts a thread.
         # health: allow HX012 -- the starter only starts workers; each item runs in a fresh empty Context
@@ -97,7 +129,8 @@ class _UnboundedThreadExecutor(concurrent.futures.Executor):
                 self._threads.add(worker.thread)
                 worker.inbox.put(item)
             elif on_loop:
-                # The starter takes the GIL wait; shutdown drains it before reading _threads.
+                # The starter takes the GIL wait; shutdown snapshots this accepted start with _threads.
+                self._start_pending += 1
                 self._to_start.put(item)
             else:
                 # Off the loop the wait costs no one else, and a caller sees the OS thread limit here.
@@ -131,20 +164,24 @@ class _UnboundedThreadExecutor(concurrent.futures.Executor):
                 if self._cancel_queued:
                     fut.cancel()
                 worker, t = (None, None) if fut.cancelled() else self._new_worker(item, start=False)
+                if t is None:
+                    self._start_pending -= 1
             del item
             if t is None:
                 continue
+            started = False
             try:
                 t.start()
+                started = True
             except RuntimeError as exc:  # the OS thread limit: the awaiting caller gets it, as submit raised it
                 with suppress(concurrent.futures.InvalidStateError):  # cancelled meanwhile: nobody waits
                     fut.set_exception(exc)
-                continue
             finally:
                 del fut
-            with self._lock:
-                if not worker.parked:
-                    self._threads.add(t)
+                with self._lock:
+                    self._start_pending -= 1
+                    if started and not worker.parked:
+                        self._threads.add(t)
 
     def _work(self, worker: _Worker) -> None:
         item = worker.inbox.get()  # the first item, queued before start()
@@ -186,17 +223,17 @@ class _UnboundedThreadExecutor(concurrent.futures.Executor):
             # submit() claimed this worker as the timeout fired: its item is already on the way.
             return worker.inbox.get()
 
-    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False):
-        # Nothing waits for a worker. Items the starter has not started yet were accepted: they run,
-        # unless cancel_futures drops them, as ThreadPoolExecutor drops its queued work. Either way the
-        # starter is done before _threads is read, so callers reading it after shutdown(wait=False)
-        # (GatewayRunner._stop_pool) see every item that will run.
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False, starter_timeout: float | None = None):
+        # Nothing waits for a worker unless wait=True. Items the starter has not started yet were
+        # accepted: they run, unless cancel_futures drops them. Normally the starter is done before
+        # _threads is read. A gateway stop may bound that join; its caller then treats a live starter
+        # as a possible unregistered worker so SessionDB handles stay open.
         with self._lock:
             self._shutdown = True
             self._cancel_queued = cancel_futures
             idle, self._idle = self._idle, []
         self._to_start.put(None)
-        self._starter.join()
+        self._starter.join(starter_timeout)
         with self._lock:
             threads = list(self._threads)
         for worker in idle:

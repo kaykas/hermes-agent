@@ -36,6 +36,7 @@ from gateway.run_adapters_recovery import (
 )
 from gateway.run_shutdown import _log_suppressed
 from gateway.session import SessionSource
+from gateway.stop_budget import stop_wait_budget
 from hermes_cli.env_loader import resolve_home_dotenv
 from hermes_cli.observability.shared_metrics_gateway import record_platform_connect, record_platform_disconnect
 from pathlib import Path
@@ -117,6 +118,18 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         timeout = self._adapter_disconnect_timeout_secs()
         suffix = f" (profile: {profile})" if profile else ""
         started_at = time.monotonic()
+
+        def _budget_spent() -> bool:  # launchd-timed stop: each wait gets at most what its budget has left
+            nonlocal timeout
+            bounded = stop_wait_budget(self, timeout if timeout > 0 else None)
+            timeout = timeout if bounded is None else bounded
+            if bounded is None or bounded > 0:
+                return False
+            logger.warning("✗ %s teardown skipped: launchd's exit timeout leaves no budget%s", platform.value, suffix)
+            return True
+
+        if _budget_spent():
+            return
         try:
             if not await self._await_adapter_cleanup_with_timeout(adapter.cancel_background_tasks(), timeout):
                 logger.warning(
@@ -125,6 +138,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                 )
         except Exception as e:
             logger.debug("✗ %s background-task cancel error%s: %s", platform.value, suffix, e)
+        if _budget_spent():
+            return
         with _log_suppressed(
             logging.ERROR, "✗ %s disconnect error after %.2fs%s: %s",
             platform.value, time.monotonic() - started_at, suffix,

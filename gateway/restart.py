@@ -1,6 +1,7 @@
 """Shared gateway restart constants and supervisor detection helpers."""
 
 import importlib
+import logging
 import math
 import os
 import re
@@ -16,6 +17,41 @@ GATEWAY_FATAL_CONFIG_EXIT_CODE = getattr(
 
 # EX_TEMPFAIL (sysexits.h): ask the service manager to restart after a graceful drain/reload.
 GATEWAY_SERVICE_RESTART_EXIT_CODE = 75
+
+logger = logging.getLogger("gateway.run")
+
+
+def _exit_with_failure_verdict(runner) -> bool:
+    """True (after logging the reason) when the runner asked for a failure exit."""
+    if not runner.should_exit_with_failure:
+        return False
+    if runner.exit_reason:
+        logger.error("Gateway exiting with failure: %s", runner.exit_reason)
+    return True
+
+
+def _resolve_gateway_exit_verdict(runner, signal_initiated_shutdown: bool) -> bool:
+    """Resolve the process verdict after either startup abort or normal shutdown."""
+    if _exit_with_failure_verdict(runner):
+        return False
+    if runner.exit_code is not None:
+        raise SystemExit(runner.exit_code)
+    if signal_initiated_shutdown and not runner._restart_requested:
+        logger.info(
+            "Exiting with code 1 (signal-initiated shutdown without restart "
+            "request) so the service manager can revive the gateway."
+        )
+        return False
+    # Older restart paths may not set ``runner.exit_code``; retain the service-restart fallback.
+    if runner._restart_via_service:
+        logger.info(
+            "Exiting with code %d (service-restart requested) so the service "
+            "manager relaunches the gateway.",
+            GATEWAY_SERVICE_RESTART_EXIT_CODE,
+        )
+        raise SystemExit(GATEWAY_SERVICE_RESTART_EXIT_CODE)
+    return True
+
 # EX_CONFIG (sysexits.h): fatal configuration error (token collision, no platforms);
 # the s6 finish script maps it to exit 125 so the supervisor stops restarting.
 # See #51228. GATEWAY_FATAL_CONFIG_EXIT_CODE (78) lives in hermes_constants, imported above,
@@ -82,6 +118,12 @@ LAUNCHD_STOP_CLEANUP_RESERVE_S = 10.0
 # stack dump + os._exit actually land. The dump is normally sub-second; the
 # margin covers a slow disk, not a stderr pipe nobody reads (that blocks it).
 LAUNCHD_WATCHDOG_DUMP_MARGIN_S = 2.0
+# Kept back from the watchdog leash by every bounded wait of a launchd-timed stop (gateway/stop_budget):
+# it covers only the non-blocking tail after the last of them — executor quiesce result, SessionDB
+# close, exit markers and the 2s-bounded status flush. Measured over 89 logged stops: final tool kill
+# -> "Gateway stopped" took at most 0.17s. The multi-second phases (adapter teardown up to 21.8s, the
+# tool-kill sweep up to 30.8s, post-stop MCP 5s) are clamped to the deadline, not covered by this.
+LAUNCHD_STOP_TAIL_RESERVE_S = 3.0
 
 _LAUNCHD_EXIT_TIMEOUT_RE = re.compile(r"^\s*exit timeout\s*=\s*(\d+)\s*$", re.MULTILINE)
 
@@ -184,26 +226,48 @@ def resolve_launchd_capped_drain(
     """
 
     drain = _seconds(drain_timeout)
-    budget = _seconds(launchd_exit_timeout_s)  # None / non-numeric → 0.0 → no budget applies
+    budget = 0.0 if isinstance(launchd_exit_timeout_s, bool) else _seconds(launchd_exit_timeout_s)
     if budget <= 0.0:
         return drain
     return min(drain, max(budget - _seconds(cleanup_reserve_s), 0.0))
 
 
-def effective_stop_drain_timeout(runner: object) -> float:
+def effective_stop_drain_timeout(runner: object, *, elapsed: float = 0.0) -> float:
     """Drain budget for the stop in progress on ``runner``.
 
     Signal-driven stops under launchd are timed by launchd's live
     ``ExitTimeOut`` (``runner._launchd_exit_timeout_s``, set at boot);
     everything else — in-band SIGUSR1 restart after the turn, ``--replace``
-    takeover, tests — keeps the configured drain. Duck-typed and
-    getattr-guarded on purpose: shutdown-path tests drive ``_stop_impl``
-    from bare doubles that are not ``GatewayRunner`` instances.
+    takeover, tests — keeps the configured drain. ``elapsed`` is the stop
+    time already spent before the drain (launchd's clock started at SIGTERM),
+    so the drain still ends ``LAUNCHD_STOP_CLEANUP_RESERVE_S`` before the
+    budget. Duck-typed and getattr-guarded on purpose: shutdown-path tests
+    drive ``_stop_impl`` from bare doubles that are not ``GatewayRunner``
+    instances.
     """
     drain = getattr(runner, "_restart_drain_timeout", DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT)
     if not getattr(runner, "_stop_requested_by_signal", False):
         return drain
-    return resolve_launchd_capped_drain(drain, getattr(runner, "_launchd_exit_timeout_s", None))
+    return resolve_launchd_capped_drain(
+        drain, getattr(runner, "_launchd_exit_timeout_s", None),
+        cleanup_reserve_s=LAUNCHD_STOP_CLEANUP_RESERVE_S + _seconds(elapsed),
+    )
+
+
+def effective_post_interrupt_grace(runner: object, grace: float, elapsed: float) -> float:
+    """Unwind wait after interrupting agents, for the stop in progress on ``runner``.
+
+    Under a launchd-timed (signal-driven) stop the fixed grace must not run past
+    the watchdog leash (``ExitTimeOut - LAUNCHD_WATCHDOG_DUMP_MARGIN_S``) minus
+    ``LAUNCHD_STOP_TAIL_RESERVE_S`` for the teardown tail; ``elapsed`` is the
+    stop time spent so far. Everything else keeps ``grace`` unchanged.
+    """
+    if not getattr(runner, "_stop_requested_by_signal", False):
+        return _seconds(grace)
+    return resolve_launchd_capped_drain(
+        grace, getattr(runner, "_launchd_exit_timeout_s", None),
+        cleanup_reserve_s=LAUNCHD_WATCHDOG_DUMP_MARGIN_S + LAUNCHD_STOP_TAIL_RESERVE_S + _seconds(elapsed),
+    )
 
 
 def effective_stop_watchdog_delay(runner: object, watchdog_delay: float) -> float:
