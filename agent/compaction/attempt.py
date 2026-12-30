@@ -27,6 +27,7 @@ import logging
 import re
 import sqlite3
 import threading
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Optional, cast
 # Re-exported API; in-tree callers import agent.compaction._feasibility directly (its docstring says why).
 from agent.compaction._feasibility import (
@@ -1059,6 +1060,9 @@ class CompactionWindowMixin:
         _find_tail_cut_by_tokens: Any
         _find_last_user_message_idx: Any
         _prune_old_tool_results: Any
+        _augment_summary_lean: Any
+        _bounded_chat_history: Any
+        _with_summary_prefix: Any
         _drop_blank_echoes: Any
         _demote_stale_tail_tools: Any
         _strip_context_summary_handoff_message: Any
@@ -1324,5 +1328,35 @@ class CompactionWindowMixin:
         """Adopt a prepared summary as an inline summary call would have left it; returns the handoff text."""
         from agent.compaction.prepared_compaction import adopt
 
+        cap = getattr(self, "telegram_dm_summary_chars", 0)
+        if (
+            type(cap) is int
+            and cap > 0
+            and getattr(self, "tail_mode", "lean") == "lean"
+        ):
+            # This branch uses turns only for the recovery footer's region length.
+            from agent.compaction.skills import _LEAN_RECOVERY_HEADING
+
+            turns = [{}] * max(0, prepared.compress_end - prepared.compress_start)
+            body = prepared.body
+            footer_prefix = "\n\n" + _LEAN_RECOVERY_HEADING + "\n"
+            prose, separator, recovery = body.rpartition(footer_prefix)
+            footer = footer_prefix + recovery if separator else ""
+            if not separator and body.startswith(_LEAN_RECOVERY_HEADING + "\n"):
+                prose = ""
+                recovery = body[len(_LEAN_RECOVERY_HEADING) + 1:]
+                footer = _LEAN_RECOVERY_HEADING + "\n" + recovery
+            if footer and "session_search(" in recovery and "\n## " not in recovery:
+                # An already valid terminal footer needs no second rewrite. Rebound only when a newly
+                # lowered cap requires it; inline heading mentions remain ordinary summary prose.
+                if len(body) + len(_SKILL_SAFETY_SUFFIX) > cap:
+                    body = self._bounded_chat_history(prose, footer=footer)
+            else:
+                body = self._augment_summary_lean(body, turns)
+            prepared = replace(
+                prepared,
+                summary=self._with_summary_prefix(body),
+                body=body,
+            )
         adopt(self, prepared)
         return prepared.summary

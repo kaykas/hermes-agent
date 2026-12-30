@@ -118,6 +118,217 @@ def _summary_row(compressed: list) -> dict:
     return rows[0]
 
 
+def test_prepared_summary_adoption_uses_gateway_dm_limit():
+    from agent.context_compressor import _skill_pruned_marker
+
+    cc = _compressor()
+    # test_cached_gateway_policy proves the real gateway setter enables this on a persisted Telegram DM.
+    cc.telegram_dm_summary_chars = 16000
+
+    marker = _skill_pruned_marker("test-driven-development")
+    long_summary = "## Active State\nKeep the fleet context\n## Blocked\nNo restart\n" + "Old work. " * 14000
+    long_summary += "\n## Constraints & Preferences\n" + marker
+    msgs = _messages(30, size=12000)
+    entry = _prepare(cc, msgs)
+    region_len = entry.compress_end - entry.compress_start
+    cc.prepared_compaction._entry = pc.replace(
+        cc.prepared_compaction._entry,
+        summary=long_summary,
+        body=long_summary,
+        identities=pc.prefix_identities(msgs, entry.compress_end),
+    )
+
+    compressed = cc.compress(msgs, current_tokens=cc.threshold_tokens + 1)
+
+    assert len(cc._previous_summary) <= 16000
+    for required in ("Keep the fleet context", "No restart", marker, "session_search("):
+        assert required in cc._previous_summary
+    assert f"The {region_len} compacted message(s)" in cc._previous_summary
+    assert cc._previous_summary.count(marker) == 1
+    assert cc._with_summary_prefix(cc._previous_summary) in _summary_row(compressed)["content"]
+
+
+def test_capped_prepared_adoption_clears_taken_state_without_abort_telemetry():
+    cc = _compressor()
+    cc.telegram_dm_summary_chars = 16000
+    msgs = _messages(30, size=12000)
+    entry = _prepare(cc, msgs)
+    long_summary = "## Active State\nKeep the fleet context\n" + "Old work. " * 14000
+    cc.prepared_compaction._entry = pc.replace(
+        entry,
+        summary=long_summary,
+        body=long_summary,
+        identities=pc.prefix_identities(msgs, entry.compress_end),
+    )
+    events = []
+
+    with patch.object(
+        pc,
+        "_record",
+        side_effect=lambda event, **data: events.append((event, data.get("reason"))),
+    ):
+        cc.compress(msgs, current_tokens=cc.threshold_tokens + 1)
+        assert cc.prepared_compaction._taken is None
+        cc.prepared_compaction._count_unspliced()
+
+    assert ("used", None) in events
+    assert ("discarded", "compaction_aborted") not in events
+
+
+def test_capped_prepared_adoption_does_not_duplicate_recovery_footer():
+    cc = _compressor()
+    cc.telegram_dm_summary_chars = 16000
+    msgs = _messages(30, size=12000)
+    entry = _prepare(cc, msgs)
+    region_len = entry.compress_end - entry.compress_start
+    long_summary = "## Active State\nKeep the fleet context\n" + "Old work. " * 14000
+    augmented = cc._augment_summary_lean(long_summary, [{}] * region_len)
+    cc.prepared_compaction._entry = pc.replace(
+        entry,
+        summary=augmented,
+        body=augmented,
+        identities=pc.prefix_identities(msgs, entry.compress_end),
+    )
+
+    cc.compress(msgs, current_tokens=cc.threshold_tokens + 1)
+
+    assert cc._previous_summary.count("## Context Recovery") == 1
+    assert cc._previous_summary.count("session_search(") == 1
+    assert len(cc._previous_summary) <= 16000
+
+
+def test_capped_prepared_adoption_rebounds_augmented_body_when_cap_is_lowered():
+    cc = _compressor()
+    cc.telegram_dm_summary_chars = 64000
+    msgs = _messages(30, size=12000)
+    entry = _prepare(cc, msgs)
+    region_len = entry.compress_end - entry.compress_start
+    long_summary = (
+        "## Active State\nKeep the fleet context\n"
+        "## Completed Actions\n" + "Old work. " * 14000
+    )
+    augmented = cc._augment_summary_lean(long_summary, [{}] * region_len)
+    assert len(augmented) > 16000
+    assert augmented.count("## Context Recovery") == 1
+    cc.telegram_dm_summary_chars = 16000
+    cc.prepared_compaction._entry = pc.replace(
+        entry,
+        summary=augmented,
+        body=augmented,
+        identities=pc.prefix_identities(msgs, entry.compress_end),
+    )
+
+    cc.compress(msgs, current_tokens=cc.threshold_tokens + 1)
+
+    assert cc._previous_summary.count("## Context Recovery") == 1
+    assert cc._previous_summary.count("session_search(") == 1
+    assert len(cc._previous_summary) <= 16000
+
+
+def test_capped_prepared_adoption_ignores_inline_recovery_heading_before_terminal_footer():
+    cc = _compressor()
+    cc.telegram_dm_summary_chars = 64000
+    msgs = _messages(30, size=12000)
+    entry = _prepare(cc, msgs)
+    region_len = entry.compress_end - entry.compress_start
+    long_summary = (
+        "## Active State\nKeep the fleet context\n"
+        "Narrative ## Context Recovery is an inline mention, not the footer.\n"
+        "## Completed Actions\n" + "Old work. " * 14000
+    )
+    augmented = cc._augment_summary_lean(long_summary, [{}] * region_len)
+    assert augmented.count("session_search(") == 1
+    cc.telegram_dm_summary_chars = 16000
+    cc.prepared_compaction._entry = pc.replace(
+        entry,
+        summary=augmented,
+        body=augmented,
+        identities=pc.prefix_identities(msgs, entry.compress_end),
+    )
+
+    cc.compress(msgs, current_tokens=cc.threshold_tokens + 1)
+
+    assert "Narrative ## Context Recovery is an inline mention" in cc._previous_summary
+    assert cc._previous_summary.count("session_search(") == 1
+    assert cc._previous_summary.endswith("do not guess at lost specifics when you can look them up.")
+    assert len(cc._previous_summary) <= 16000
+
+
+def test_capped_prepared_adoption_adds_footer_after_inline_recovery_heading():
+    cc = _compressor()
+    msgs = _messages(30, size=12000)
+    entry = _prepare(cc, msgs)
+    region_len = entry.compress_end - entry.compress_start
+    body = (
+        "## Active State\nKeep the fleet context\n"
+        "Narrative ## Context Recovery is an inline mention, not the footer.\n"
+        + "Old work. " * 100
+    )
+    uncapped = cc._augment_summary_lean(body, [{}] * region_len)
+    assert "session_search(" not in uncapped
+    cc.telegram_dm_summary_chars = 16000
+    cc.prepared_compaction._entry = pc.replace(
+        entry,
+        summary=uncapped,
+        body=uncapped,
+        identities=pc.prefix_identities(msgs, entry.compress_end),
+    )
+
+    cc.compress(msgs, current_tokens=cc.threshold_tokens + 1)
+
+    assert cc._previous_summary.count("session_search(") == 1
+    assert cc._previous_summary.endswith("do not guess at lost specifics when you can look them up.")
+    assert len(cc._previous_summary) <= 16000
+
+
+def test_capped_prepared_adoption_keeps_one_pruned_skills_heading():
+    from agent.context_compressor import _skill_pruned_marker
+
+    cc = _compressor()
+    cc.telegram_dm_summary_chars = 16000
+    msgs = _messages(30, size=12000)
+    entry = _prepare(cc, msgs)
+    region_len = entry.compress_end - entry.compress_start
+    marker = _skill_pruned_marker("test-driven-development")
+    long_summary = (
+        "## Active State\nKeep the fleet context\n"
+        "## Pruned Skills\n" + marker + "\n"
+        "## Completed Actions\n" + "Old work. " * 14000
+    )
+    augmented = cc._augment_summary_lean(long_summary, [{}] * region_len)
+    cc.prepared_compaction._entry = pc.replace(
+        entry,
+        summary=augmented,
+        body=augmented,
+        identities=pc.prefix_identities(msgs, entry.compress_end),
+    )
+
+    cc.compress(msgs, current_tokens=cc.threshold_tokens + 1)
+
+    assert cc._previous_summary.count("## Pruned Skills") == 1
+    assert cc._previous_summary.count(marker) == 1
+    assert len(cc._previous_summary) <= 16000
+
+
+@pytest.mark.parametrize("invalid_cap", [None, True])
+def test_prepared_adoption_ignores_non_integer_dm_cap(invalid_cap):
+    cc = _compressor()
+    msgs = _messages(30, size=12000)
+    entry = _prepare(cc, msgs)
+    body = "Prepared summary without a DM cap."
+    cc.telegram_dm_summary_chars = invalid_cap
+    cc.prepared_compaction._entry = pc.replace(
+        entry,
+        summary=body,
+        body=body,
+        identities=pc.prefix_identities(msgs, entry.compress_end),
+    )
+
+    cc.compress(msgs, current_tokens=cc.threshold_tokens + 1)
+
+    assert body in cc._previous_summary
+
+
 # --------------------------------------------------------------------------- default off
 
 

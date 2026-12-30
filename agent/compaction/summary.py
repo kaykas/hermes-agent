@@ -1016,6 +1016,13 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         body = text
         for name in names:
             body = body.replace(_skill_pruned_marker(name), "")
+        # Re-injection adds the canonical section below. Remove only a heading whose markers were
+        # just lifted out, not a same-named phrase inside summary prose.
+        body = re.sub(
+            rf"(?m)^{re.escape(_PRUNED_SKILLS_SECTION_HEADING)}[ \t]*\n(?=\s*(?:## |\Z))",
+            "",
+            body,
+        )
         body = body.strip()
         if len(body) > available:
             # Old handoffs can contain a very long numbered log before live constraints.
