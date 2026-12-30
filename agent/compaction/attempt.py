@@ -1328,8 +1328,10 @@ class CompactionWindowMixin:
         """Adopt a prepared summary as an inline summary call would have left it; returns the handoff text."""
         from agent.compaction.prepared_compaction import adopt
 
+        cap = getattr(self, "telegram_dm_summary_chars", 0)
         if (
-            getattr(self, "telegram_dm_summary_chars", 0) > 0
+            type(cap) is int
+            and cap > 0
             and getattr(self, "tail_mode", "lean") == "lean"
         ):
             # This branch uses turns only for the recovery footer's region length.
@@ -1337,14 +1339,20 @@ class CompactionWindowMixin:
 
             turns = [{}] * max(0, prepared.compress_end - prepared.compress_start)
             body = prepared.body
-            if _LEAN_RECOVERY_HEADING not in body:
-                body = self._augment_summary_lean(body, turns)
+            footer_prefix = "\n\n" + _LEAN_RECOVERY_HEADING + "\n"
+            prose, separator, recovery = body.rpartition(footer_prefix)
+            footer = footer_prefix + recovery if separator else ""
+            if not separator and body.startswith(_LEAN_RECOVERY_HEADING + "\n"):
+                prose = ""
+                recovery = body[len(_LEAN_RECOVERY_HEADING) + 1:]
+                footer = _LEAN_RECOVERY_HEADING + "\n" + recovery
+            if footer and "session_search(" in recovery and "\n## " not in recovery:
+                # An already valid terminal footer needs no second rewrite. Rebound only when a newly
+                # lowered cap requires it; inline heading mentions remain ordinary summary prose.
+                if len(body) + len(_SKILL_SAFETY_SUFFIX) > cap:
+                    body = self._bounded_chat_history(prose, footer=footer)
             else:
-                body, _, recovery = body.partition(_LEAN_RECOVERY_HEADING)
-                body = self._bounded_chat_history(
-                    body,
-                    footer="\n\n" + _LEAN_RECOVERY_HEADING + recovery,
-                )
+                body = self._augment_summary_lean(body, turns)
             prepared = replace(
                 prepared,
                 summary=self._with_summary_prefix(body),
