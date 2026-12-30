@@ -1061,6 +1061,7 @@ class CompactionWindowMixin:
         _find_last_user_message_idx: Any
         _prune_old_tool_results: Any
         _augment_summary_lean: Any
+        _bounded_chat_history: Any
         _with_summary_prefix: Any
         _drop_blank_echoes: Any
         _demote_stale_tail_tools: Any
@@ -1338,6 +1339,12 @@ class CompactionWindowMixin:
             body = prepared.body
             if _LEAN_RECOVERY_HEADING not in body:
                 body = self._augment_summary_lean(body, turns)
+            else:
+                body, _, recovery = body.partition(_LEAN_RECOVERY_HEADING)
+                body = self._bounded_chat_history(
+                    body,
+                    footer="\n\n" + _LEAN_RECOVERY_HEADING + recovery,
+                )
             prepared = replace(
                 prepared,
                 summary=self._with_summary_prefix(body),

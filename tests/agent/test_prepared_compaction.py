@@ -197,6 +197,34 @@ def test_capped_prepared_adoption_does_not_duplicate_recovery_footer():
     assert len(cc._previous_summary) <= 16000
 
 
+def test_capped_prepared_adoption_rebounds_augmented_body_when_cap_is_lowered():
+    cc = _compressor()
+    cc.telegram_dm_summary_chars = 64000
+    msgs = _messages(30, size=12000)
+    entry = _prepare(cc, msgs)
+    region_len = entry.compress_end - entry.compress_start
+    long_summary = (
+        "## Active State\nKeep the fleet context\n"
+        "## Completed Actions\n" + "Old work. " * 14000
+    )
+    augmented = cc._augment_summary_lean(long_summary, [{}] * region_len)
+    assert len(augmented) > 16000
+    assert augmented.count("## Context Recovery") == 1
+    cc.telegram_dm_summary_chars = 16000
+    cc.prepared_compaction._entry = pc.replace(
+        entry,
+        summary=augmented,
+        body=augmented,
+        identities=pc.prefix_identities(msgs, entry.compress_end),
+    )
+
+    cc.compress(msgs, current_tokens=cc.threshold_tokens + 1)
+
+    assert cc._previous_summary.count("## Context Recovery") == 1
+    assert cc._previous_summary.count("session_search(") == 1
+    assert len(cc._previous_summary) <= 16000
+
+
 # --------------------------------------------------------------------------- default off
 
 
