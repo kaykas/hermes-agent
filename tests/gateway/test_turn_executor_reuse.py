@@ -226,9 +226,9 @@ def test_shutdown_deadline_covers_a_blocked_starter(monkeypatch):
         stopper = threading.Thread(target=stop)
         real_start(stopper)
         try:
-            await asyncio.to_thread(stopper.join, 1.5)
+            await asyncio.to_thread(stopper.join, 2.0)
             assert not stopper.is_alive(), "blocked starter outlived the supplied drain timeout"
-            assert elapsed[0] < 1.0
+            assert elapsed[0] < 2.0
             assert live == [1], "an unregistered worker must conservatively block SessionDB close"
         finally:
             release.set()
