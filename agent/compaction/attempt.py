@@ -27,6 +27,7 @@ import logging
 import re
 import sqlite3
 import threading
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Optional, cast
 # Re-exported API; in-tree callers import agent.compaction._feasibility directly (its docstring says why).
 from agent.compaction._feasibility import (
@@ -1059,6 +1060,8 @@ class CompactionWindowMixin:
         _find_tail_cut_by_tokens: Any
         _find_last_user_message_idx: Any
         _prune_old_tool_results: Any
+        _augment_summary_lean: Any
+        _with_summary_prefix: Any
         _drop_blank_echoes: Any
         _demote_stale_tail_tools: Any
         _strip_context_summary_handoff_message: Any
@@ -1324,5 +1327,17 @@ class CompactionWindowMixin:
         """Adopt a prepared summary as an inline summary call would have left it; returns the handoff text."""
         from agent.compaction.prepared_compaction import adopt
 
+        if (
+            getattr(self, "telegram_dm_summary_chars", 0) > 0
+            and getattr(self, "tail_mode", "lean") == "lean"
+        ):
+            # This branch uses turns only for the recovery footer's region length.
+            turns = [{}] * max(0, prepared.compress_end - prepared.compress_start)
+            body = self._augment_summary_lean(prepared.body, turns)
+            prepared = replace(
+                prepared,
+                summary=self._with_summary_prefix(body),
+                body=body,
+            )
         adopt(self, prepared)
         return prepared.summary

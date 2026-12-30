@@ -118,6 +118,36 @@ def _summary_row(compressed: list) -> dict:
     return rows[0]
 
 
+def test_prepared_summary_adoption_uses_gateway_dm_limit():
+    from agent.context_compressor import _skill_pruned_marker
+
+    cc = _compressor()
+    # test_cached_gateway_policy proves the real gateway setter enables this on a persisted Telegram DM.
+    cc.telegram_dm_summary_chars = 16000
+
+    marker = _skill_pruned_marker("test-driven-development")
+    long_summary = "## Active State\nKeep the fleet context\n## Blocked\nNo restart\n" + "Old work. " * 14000
+    long_summary += "\n## Constraints & Preferences\n" + marker
+    msgs = _messages(30, size=12000)
+    entry = _prepare(cc, msgs)
+    region_len = entry.compress_end - entry.compress_start
+    cc.prepared_compaction._entry = pc.replace(
+        cc.prepared_compaction._entry,
+        summary=long_summary,
+        body=long_summary,
+        identities=pc.prefix_identities(msgs, entry.compress_end),
+    )
+
+    compressed = cc.compress(msgs, current_tokens=cc.threshold_tokens + 1)
+
+    assert len(cc._previous_summary) <= 16000
+    for required in ("Keep the fleet context", "No restart", marker, "session_search("):
+        assert required in cc._previous_summary
+    assert f"The {region_len} compacted message(s)" in cc._previous_summary
+    assert cc._previous_summary.count(marker) == 1
+    assert cc._with_summary_prefix(cc._previous_summary) in _summary_row(compressed)["content"]
+
+
 # --------------------------------------------------------------------------- default off
 
 
