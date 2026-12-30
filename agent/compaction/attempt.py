@@ -1618,6 +1618,17 @@ class CompactionWindowMixin:
         """Adopt a prepared summary as an inline summary call would have left it; returns the handoff text."""
         from agent.compaction.modes.prepared import adopt
 
+        if getattr(self, "telegram_dm_summary_chars", None) and getattr(self, "tail_mode", "lean") == "lean":
+            # A saved candidate may predate the direct-chat bound. Bound both the stored handoff and
+            # the iterative base before adopting it.
+            from dataclasses import replace
+            turns = [{}] * max(0, prepared.compress_end - prepared.compress_start)
+            body = self._augment_summary_lean(prepared.body, turns)  # ty: ignore[missing-attribute]
+            prepared = replace(
+                prepared,
+                summary=self._with_summary_prefix(body),  # ty: ignore[missing-attribute]
+                body=body,
+            )
         adopt(self, prepared)
         # The pass wrote its recovery text for the tools of its moment (or of the agent that saved it): name
         # session_search only if this session can call it now.

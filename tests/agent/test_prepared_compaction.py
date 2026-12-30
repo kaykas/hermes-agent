@@ -232,6 +232,30 @@ def test_pass_runs_under_the_callers_profile_scope(tmp_path):
 # --------------------------------------------------------------------------- the splice
 
 
+def test_prepared_adoption_enforces_telegram_dm_stored_cap():
+    """A saved or older prepared handoff is bounded at adoption, not only at generation."""
+    from tools.results import strip_archive_list
+
+    cc = _compressor()
+    cc.telegram_dm_summary_chars = 16000
+    msgs = _messages(30, size=2400)
+    prepared = _prepare(cc, msgs)
+    body = "## Goal\n" + ("oversized prepared history " * 1000) + "\n\n## Active State\nKeep the live tail."
+    from dataclasses import replace
+    prepared = replace(
+        prepared, summary=cc._with_summary_prefix(body), body=body,
+    )
+    cc.calls.clear()
+
+    stored = cc._adopt_prepared_summary(prepared)
+
+    assert cc.calls == []
+    bounded = strip_archive_list(ContextCompressor._strip_summary_prefix(stored))
+    assert len(bounded) <= 16000
+    assert len(cc._previous_summary) <= 16000
+    assert "Keep the live tail." in stored
+
+
 @pytest.mark.parametrize("pass_state", ["completed", "running"])
 def test_growth_past_the_candidate_beyond_the_tail_budget_still_splices_keeping_it_all_in_the_tail(pass_state):
     """However much arrived after the pass started, it joins the tail: no second summary call."""
