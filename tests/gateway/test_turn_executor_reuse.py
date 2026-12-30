@@ -298,6 +298,11 @@ def test_zero_timeout_does_not_count_an_idle_eager_starter(monkeypatch, use_work
                 loop = asyncio.get_running_loop()
                 assert await loop.run_in_executor(ex, lambda: "ran") == "ran"
                 await asyncio.to_thread(_wait_parked, ex)
+                await asyncio.to_thread(
+                    wait_until,
+                    lambda: ex._start_pending == 0,
+                    what="starter finished registering the parked worker",
+                )
                 workers.extend(worker.thread for worker in ex._idle)
             assert runner._shutdown_executor(drain_timeout=0.0) == 0
 
