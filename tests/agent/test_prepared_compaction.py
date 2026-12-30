@@ -148,6 +148,55 @@ def test_prepared_summary_adoption_uses_gateway_dm_limit():
     assert cc._with_summary_prefix(cc._previous_summary) in _summary_row(compressed)["content"]
 
 
+def test_capped_prepared_adoption_clears_taken_state_without_abort_telemetry():
+    cc = _compressor()
+    cc.telegram_dm_summary_chars = 16000
+    msgs = _messages(30, size=12000)
+    entry = _prepare(cc, msgs)
+    long_summary = "## Active State\nKeep the fleet context\n" + "Old work. " * 14000
+    cc.prepared_compaction._entry = pc.replace(
+        entry,
+        summary=long_summary,
+        body=long_summary,
+        identities=pc.prefix_identities(msgs, entry.compress_end),
+    )
+    events = []
+
+    with patch.object(
+        pc,
+        "_record",
+        side_effect=lambda event, **data: events.append((event, data.get("reason"))),
+    ):
+        cc.compress(msgs, current_tokens=cc.threshold_tokens + 1)
+        assert cc.prepared_compaction._taken is None
+        cc.prepared_compaction._count_unspliced()
+
+    assert ("used", None) in events
+    assert ("discarded", "compaction_aborted") not in events
+
+
+def test_capped_prepared_adoption_does_not_duplicate_recovery_footer():
+    cc = _compressor()
+    cc.telegram_dm_summary_chars = 16000
+    msgs = _messages(30, size=12000)
+    entry = _prepare(cc, msgs)
+    region_len = entry.compress_end - entry.compress_start
+    long_summary = "## Active State\nKeep the fleet context\n" + "Old work. " * 14000
+    augmented = cc._augment_summary_lean(long_summary, [{}] * region_len)
+    cc.prepared_compaction._entry = pc.replace(
+        entry,
+        summary=augmented,
+        body=augmented,
+        identities=pc.prefix_identities(msgs, entry.compress_end),
+    )
+
+    cc.compress(msgs, current_tokens=cc.threshold_tokens + 1)
+
+    assert cc._previous_summary.count("## Context Recovery") == 1
+    assert cc._previous_summary.count("session_search(") == 1
+    assert len(cc._previous_summary) <= 16000
+
+
 # --------------------------------------------------------------------------- default off
 
 

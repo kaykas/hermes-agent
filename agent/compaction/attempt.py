@@ -1332,8 +1332,12 @@ class CompactionWindowMixin:
             and getattr(self, "tail_mode", "lean") == "lean"
         ):
             # This branch uses turns only for the recovery footer's region length.
+            from agent.compaction.skills import _LEAN_RECOVERY_HEADING
+
             turns = [{}] * max(0, prepared.compress_end - prepared.compress_start)
-            body = self._augment_summary_lean(prepared.body, turns)
+            body = prepared.body
+            if _LEAN_RECOVERY_HEADING not in body:
+                body = self._augment_summary_lean(body, turns)
             prepared = replace(
                 prepared,
                 summary=self._with_summary_prefix(body),

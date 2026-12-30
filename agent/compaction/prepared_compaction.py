@@ -951,8 +951,8 @@ def adopt(compressor: Any, prepared: PreparedSummary) -> None:
     telemetry = getattr(compressor, "_active_compression_telemetry", None)
     if state is not None:
         with state._lock:
-            if state._taken is prepared:
-                state._taken = None
+            # Adoption may replace the taken dataclass while applying the DM cap.
+            state._taken = None
             state.spliced_attempt_id = telemetry.get("attempt_id") if isinstance(telemetry, dict) else None
     compressor._record_summary_success(prepared.body)
     for name, value in ({} if prepared.restored else prepared.call_state).items():
