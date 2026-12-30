@@ -52,7 +52,7 @@ from gateway.response_filters import storage_failure_reply
 from gateway.run_resume_evidence import unanswered_tool_calls_record
 from gateway.config_path_guard import redact_config_paths
 from hermes_cli.fallback_config import pre_agent_fallback_notice
-from gateway.turn_executor import drain_workers
+from gateway.turn_executor import drain_pools
 
 # Per-session AIAgent cache bounds (agents are heavy); see _enforce_agent_cache_cap/_session_housekeeping_watcher.
 _AGENT_CACHE_MAX_SIZE = 128
@@ -3699,18 +3699,6 @@ class GatewayRunner(
         """Return the gateway-owned executor for best-effort session housekeeping."""
         return GatewayRunner._get_or_create_pool(self, "_housekeeping_executor")
 
-
-    @staticmethod
-    def _stop_pool(executor) -> list:
-        """Shut ``executor`` down without waiting; return its threads to join (`_threads` absent on test doubles)."""
-        if executor is None:
-            return []
-        try:
-            executor.shutdown(wait=False, cancel_futures=True)
-        except TypeError:
-            executor.shutdown(wait=False)
-        return list(getattr(executor, "_threads", None) or ())
-
     def _shutdown_executor(self, drain_timeout: float = 0.0) -> int:
         """Drain all pools under one deadline; any live worker can still be using SessionDB."""
         lock = getattr(self, "_executor_lock", None)
@@ -3722,8 +3710,7 @@ class GatewayRunner(
             pools = [getattr(self, name, None) for name in names]
             for name in names:
                 setattr(self, name, None)
-        workers = [w for pool in pools for w in GatewayRunner._stop_pool(pool)]
-        return drain_workers(workers, drain_timeout)
+        return drain_pools(pools, drain_timeout)
 
     # (section, key) config values baked into the agent at construction: a change MUST invalidate the
     # cached agent or a mid-gateway edit is silently ignored. Add new baked-in settings here.
